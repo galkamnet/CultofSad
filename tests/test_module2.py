@@ -1,0 +1,479 @@
+"""Юнит-тесты ядра Модуля 2 (без сети; отдельная проверка ходит в настоящую SQLite)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ.setdefault("BOT_TOKEN", "123456789:test-token-for-imports")
+os.environ.setdefault("DATABASE_PATH", "./data/test.db")
+os.environ.setdefault("ADMIN_GROUP_ID", "-1001234567890")
+os.environ.setdefault("OWNER_IDS", "111,222")
+
+import aiosqlite  # noqa: E402
+import database  # noqa: E402
+import repositories as repo  # noqa: E402
+from config import settings  # noqa: E402
+from handlers import (  # noqa: E402
+    _admin_reply_prefix,
+    _sanitize_display_tag,
+    _ticket_card_text,
+    extract_message_content,
+    make_public_ref,
+)
+from keyboards import categories_keyboard, ticket_card_keyboard  # noqa: E402
+from main import build_dispatcher  # noqa: E402
+from models import format_display_tag, is_valid_display_tag  # noqa: E402
+from owner_handlers import IsOwnerFilter, _format_admin_list  # noqa: E402
+
+
+class FakeCursor:
+    """Курсор-заменитель aiosqlite с заранее заданным результатом."""
+
+    def __init__(self, result: object) -> None:
+        self._result = result
+
+    async def fetchone(self) -> object:
+        if isinstance(self._result, BaseException):
+            raise self._result
+        return self._result
+
+    async def fetchall(self) -> object:
+        if isinstance(self._result, BaseException):
+            raise self._result
+        return self._result
+
+
+class FakeConn:
+    """Минимальный aiosqlite.Connection-заменитель с заранее заданными результатами."""
+
+    def __init__(self) -> None:
+        self.fetchone_results: list[object] = []
+        self.fetchall_results: list[object] = []
+        self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    async def execute(self, query: str, params: tuple[object, ...] = ()) -> FakeCursor:
+        self.execute_calls.append((query, params))
+        if self.fetchone_results:
+            return FakeCursor(self.fetchone_results.pop(0))
+        if self.fetchall_results:
+            return FakeCursor(self.fetchall_results.pop(0))
+        return FakeCursor(None)
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+class TestPureHelpers(unittest.TestCase):
+    def test_public_ref_format(self) -> None:
+        for _ in range(20):
+            self.assertIsNotNone(re.fullmatch(r"t_[A-Za-z0-9]{8}", make_public_ref()))
+
+    def test_sanitize_display_tag(self) -> None:
+        tag = _sanitize_display_tag("bad name!", "owner_111")
+        self.assertLessEqual(len(tag), 30)
+        self.assertIsNotNone(re.fullmatch(r"[a-zA-Zа-яА-ЯёЁ0-9_.-]{1,30}", tag))
+
+    def test_extract_photo_uses_largest_size(self) -> None:
+        message = SimpleNamespace(
+            photo=[SimpleNamespace(file_id="small"), SimpleNamespace(file_id="large")],
+            caption="подпись",
+            video=None,
+            document=None,
+            text=None,
+        )
+        content = extract_message_content(message)
+        self.assertIsNotNone(content)
+        self.assertEqual(content.kind, "photo")
+        self.assertEqual(content.media_file_id, "large")
+        self.assertEqual(content.caption, "подпись")
+
+    def test_extract_text_and_unsupported(self) -> None:
+        text_msg = SimpleNamespace(photo=None, video=None, document=None, text="hi")
+        self.assertEqual(extract_message_content(text_msg).kind, "text")
+
+        empty_msg = SimpleNamespace(photo=None, video=None, document=None, text=None)
+        self.assertIsNone(extract_message_content(empty_msg))
+
+    def test_keyboards_callback_data(self) -> None:
+        categories = [
+            {"slug": "support", "name": "Поддержка"},
+            SimpleNamespace(slug="chat", name="Общение"),
+        ]
+        kb = categories_keyboard(categories)
+        callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        self.assertEqual(callbacks, ["cat:support", "cat:chat"])
+
+        ticket_kb = ticket_card_keyboard(42)
+        ticket_callbacks = [btn.callback_data for row in ticket_kb.inline_keyboard for btn in row]
+        self.assertIn("ticket:take:42", ticket_callbacks)
+        self.assertIn("ticket:close:42", ticket_callbacks)
+
+        taken_kb = ticket_card_keyboard(42, taken=True)
+        taken_callbacks = [btn.callback_data for row in taken_kb.inline_keyboard for btn in row]
+        self.assertEqual(taken_callbacks, ["ticket:close:42"])
+
+    def test_display_tag_rules(self) -> None:
+        valid = ["Призрак", "Владелец", "Техподдержка", "Support_01", "admin-2", "A", "a" * 30, "Ёлка", "Tag-1.2_3"]
+        for tag in valid:
+            self.assertTrue(is_valid_display_tag(tag), tag)
+        invalid = ["#Призрак", "Мой тег", "", "   ", "a" * 31, "тег ", " тег", "тег#x", "тег!", "тег,другой"]
+        for tag in invalid:
+            self.assertFalse(is_valid_display_tag(tag), tag)
+        self.assertEqual(format_display_tag("Призрак"), "#Призрак")
+        self.assertEqual(format_display_tag("#Призрак"), "#Призрак")
+        self.assertEqual(format_display_tag("##Призрак"), "#Призрак")
+
+    def test_format_admin_list(self) -> None:
+        rows = [
+            {
+                "tg_user_id": 111,
+                "display_tag": "Владелец",
+                "role": "owner",
+                "category_names": "Поддержка, Общение, Универсал",
+            },
+            {
+                "tg_user_id": 222,
+                "display_tag": "Душа",
+                "role": "admin",
+                "category_names": "Поддержка",
+            },
+        ]
+        text = _format_admin_list(rows, {"Поддержка", "Общение", "Универсал"})
+        self.assertIn("ID: 111", text)
+        self.assertIn("Кат.: Все", text)
+        self.assertIn("Тег: #Душа", text)
+        self.assertIn("Кат.: Поддержка", text)
+
+    def test_dispatcher_builds(self) -> None:
+        dispatcher = build_dispatcher()
+        router_names = [router.name for router in dispatcher.sub_routers]
+        self.assertIn("admin", router_names)
+        self.assertIn("owner", router_names)
+        self.assertIn("user", router_names)
+
+
+class TestRepositories(unittest.IsolatedAsyncioTestCase):
+    async def test_create_ticket_retries_on_public_ref_collision(self) -> None:
+        conn = FakeConn()
+        conn.fetchone_results = [
+            sqlite3.IntegrityError("UNIQUE constraint failed: tickets.public_ref"),
+            {"id": 7, "public_ref": "t_second"},
+        ]
+        ticket = await repo.create_ticket(conn, user_id=1, category_id=2)  # type: ignore[arg-type]
+        self.assertEqual(ticket["id"], 7)
+        self.assertEqual(len(conn.execute_calls), 2)
+        self.assertEqual(conn.rollbacks, 1)
+
+    def test_admin_reply_prefix_and_card_privacy(self) -> None:
+        self.assertEqual(_admin_reply_prefix("Soul"), "CULT OF THE SAD ➜ #Soul\n")
+        self.assertEqual(_admin_reply_prefix("#Soul"), "CULT OF THE SAD ➜ #Soul\n")
+        card = _ticket_card_text(
+            {
+                "public_ref": "t_abc12345",
+                "category_name": "Поддержка",
+                "user_tg_id": 999999,
+                "username": "secretname",
+            }
+        )
+        self.assertNotIn("999999", card)
+        self.assertNotIn("secretname", card)
+        self.assertIn("Тикет t_abc12345", card)
+
+    async def test_try_mark_callback_processed(self) -> None:
+        conn = FakeConn()
+        conn.fetchone_results = [None, ("cb-1",)]
+        self.assertFalse(await repo.try_mark_callback_processed(conn, "cb-1"))  # type: ignore[arg-type]
+        self.assertTrue(await repo.try_mark_callback_processed(conn, "cb-1"))  # type: ignore[arg-type]
+
+
+class TestSQLiteIntegration(unittest.IsolatedAsyncioTestCase):
+    """Прогон репозиториев против настоящей временной SQLite-базы."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="cult_test_")
+        self.db_path = Path(self.tmpdir) / "data" / "bot.db"
+        self.conn = await database.init_db(self.db_path)
+        await database.create_tables(self.conn)
+
+    async def asyncTearDown(self) -> None:
+        await database.close_db()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    async def test_core_flow_on_real_sqlite(self) -> None:
+        categories = await repo.list_categories(self.conn)
+        self.assertEqual([row["slug"] for row in categories], ["support", "chat", "universal"])
+
+        # Повторное создание схемы идемпотентно: дубликатов категорий нет.
+        await database.create_tables(self.conn)
+        self.assertEqual(len(await repo.list_categories(self.conn)), 3)
+
+        user = await repo.ensure_user(self.conn, 111)
+        self.assertEqual(user["id"], 1)
+        self.assertEqual((await repo.ensure_user(self.conn, 111))["id"], 1)
+
+        admin = await repo.ensure_owner_admin(self.conn, 999, "owner_999")
+        self.assertEqual(admin["role"], "owner")
+
+        category = await repo.get_category_by_slug(self.conn, "support")
+        self.assertIsNotNone(category)
+
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=category["id"]
+        )
+        message_id = await repo.insert_message(
+            self.conn,
+            ticket_id=ticket["id"],
+            sender_type="user",
+            tg_chat_id=-1001234567890,
+            tg_message_id=555,
+            kind="text",
+            text="привет",
+        )
+        self.assertGreater(message_id, 0)
+
+        await repo.insert_group_mapping(
+            self.conn, ticket_id=ticket["id"], group_chat_id=-1001234567890, group_message_id=556
+        )
+        self.assertEqual(
+            await repo.get_ticket_id_by_group_message(
+                self.conn, group_chat_id=-1001234567890, group_message_id=556
+            ),
+            ticket["id"],
+        )
+
+        self.assertTrue(await repo.try_mark_callback_processed(self.conn, "cb-real-1"))
+        self.assertFalse(await repo.try_mark_callback_processed(self.conn, "cb-real-1"))
+
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["user_tg_id"], 111)
+        self.assertEqual(details["category_name"], "Поддержка")
+
+        assigned = await repo.assign_ticket(self.conn, ticket["id"], admin["id"])
+        self.assertIsNotNone(assigned)
+        self.assertEqual(assigned["status"], "in_progress")
+
+        await repo.mark_ticket_admin_replied(self.conn, ticket["id"], admin["id"])
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["status"], "in_progress")
+        self.assertEqual(details["assigned_admin_tag"], "owner_999")
+
+        await repo.mark_ticket_user_followup(self.conn, ticket["id"])
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["status"], "waiting_user")
+
+        closed = await repo.close_ticket(self.conn, ticket["id"])
+        self.assertIsNotNone(closed)
+        self.assertEqual(closed["status"], "closed")
+        self.assertIsNotNone(closed["closed_at"])
+
+    async def test_seed_default_data_is_idempotent(self) -> None:
+        seeded = await database.seed_default_data(self.conn)
+        self.assertEqual(seeded, settings.owner_ids)
+
+        rows = await repo.list_admins_with_categories(self.conn)
+        self.assertEqual(len(rows), len(settings.owner_ids))
+        for row in rows:
+            self.assertEqual(row["role"], "owner")
+            self.assertEqual(row["categories_count"], 3)
+
+        await database.seed_default_data(self.conn)
+        rows_after = await repo.list_admins_with_categories(self.conn)
+        self.assertEqual(len(rows_after), len(settings.owner_ids))
+
+    async def test_owner_admin_management_repositories(self) -> None:
+        admin = await repo.create_admin(self.conn, tg_user_id=555, display_tag="Soul", role="admin")
+        support = await repo.get_category_by_slug(self.conn, "support")
+        chat = await repo.get_category_by_slug(self.conn, "chat")
+        universal = await repo.get_category_by_slug(self.conn, "universal")
+
+        await repo.insert_admin_categories(self.conn, admin["id"], [universal["id"]])
+        await repo.set_admin_categories(self.conn, admin["id"], [support["id"], chat["id"]])
+
+        rows = [row for row in await repo.list_admins_with_categories(self.conn) if row["tg_user_id"] == 555]
+        self.assertEqual(len(rows), 1)
+        names = {name.strip() for name in rows[0]["category_names"].split(",")}
+        self.assertEqual(names, {"Поддержка", "Общение"})
+
+        self.assertTrue(await repo.delete_admin_by_tg_id(self.conn, 555))
+        self.assertIsNone(await repo.get_admin_by_tg_id(self.conn, 555))
+
+    async def test_panel_access_roles(self) -> None:
+        await database.seed_default_data(self.conn)
+        await repo.create_admin(self.conn, tg_user_id=333, display_tag="CoSoul", role="co_owner")
+        await repo.create_admin(self.conn, tg_user_id=444, display_tag="Plain", role="admin")
+        inactive_owner = await repo.create_admin(
+            self.conn, tg_user_id=555, display_tag="SleepyOwner", role="owner"
+        )
+        await repo.set_admin_active(self.conn, inactive_owner["id"], False)
+
+        owner_filter = IsOwnerFilter()
+
+        def msg(uid: int) -> SimpleNamespace:
+            return SimpleNamespace(from_user=SimpleNamespace(id=uid))
+
+        self.assertTrue(await owner_filter(msg(settings.owner_ids[0])))
+        self.assertTrue(await owner_filter(msg(333)))
+        self.assertFalse(await owner_filter(msg(444)))
+        self.assertFalse(await owner_filter(msg(555)))
+        self.assertFalse(await owner_filter(msg(999999)))
+
+    async def test_display_tag_uniqueness_case_insensitive(self) -> None:
+        created = await repo.create_admin(
+            self.conn, tg_user_id=666, display_tag="#Soul2", role="admin"
+        )
+        self.assertEqual(created["display_tag"], "Soul2")
+        self.assertIsNotNone(await repo.get_admin_by_display_tag(self.conn, "soul2"))
+        self.assertIsNotNone(await repo.get_admin_by_display_tag(self.conn, "SOUL2"))
+
+        await repo.create_admin(self.conn, tg_user_id=667, display_tag="Призрак", role="admin")
+        found = await repo.get_admin_by_display_tag(self.conn, "призрак")
+        self.assertIsNotNone(found)
+        self.assertEqual(found["tg_user_id"], 667)
+
+    async def test_tag_change_preserves_message_snapshot(self) -> None:
+        admin = await repo.create_admin(
+            self.conn, tg_user_id=555, display_tag="OldTag", role="admin"
+        )
+        user = await repo.ensure_user(self.conn, 111)
+        category = await repo.get_category_by_slug(self.conn, "support")
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=category["id"]
+        )
+        message_id = await repo.insert_message(
+            self.conn,
+            ticket_id=ticket["id"],
+            sender_type="admin",
+            sender_admin_id=admin["id"],
+            sender_tag_snapshot="OldTag",
+            tg_chat_id=111,
+            tg_message_id=777,
+            kind="text",
+            text="ответ",
+        )
+
+        await repo.update_admin_display_tag(self.conn, admin["id"], "NewTag")
+
+        cursor = await self.conn.execute(
+            "SELECT sender_tag_snapshot FROM messages WHERE id = ?", (message_id,)
+        )
+        row = await cursor.fetchone()
+        self.assertEqual(row["sender_tag_snapshot"], "OldTag")
+        self.assertEqual((await repo.get_admin_by_id(self.conn, admin["id"]))["display_tag"], "NewTag")
+
+    async def test_category_deactivation_preserves_ticket_history(self) -> None:
+        user = await repo.ensure_user(self.conn, 111)
+        category = await repo.get_category_by_slug(self.conn, "support")
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=category["id"]
+        )
+
+        await repo.set_category_active(self.conn, category["id"], False)
+
+        active_slugs = [row["slug"] for row in await repo.list_categories(self.conn)]
+        all_slugs = [row["slug"] for row in await repo.list_categories(self.conn, include_inactive=True)]
+        self.assertNotIn("support", active_slugs)
+        self.assertIn("support", all_slugs)
+
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["category_name"], "Поддержка")
+
+    async def test_migration_additive_dedupes_tags_and_backfills_snapshot(self) -> None:
+        old_path = Path(self.tmpdir) / "old" / "bot.db"
+        old_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(old_path)
+        conn.row_factory = aiosqlite.Row
+        try:
+            await conn.executescript(
+                """
+                CREATE TABLE admins (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_user_id INTEGER UNIQUE NOT NULL,
+                    display_tag TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    is_on_vacation BOOLEAN DEFAULT 0,
+                    added_by_admin_id INTEGER,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    slug TEXT UNIQUE NOT NULL,
+                    is_system_reserved BOOLEAN DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id INTEGER NOT NULL,
+                    sender_type TEXT NOT NULL,
+                    sender_admin_id INTEGER,
+                    tg_chat_id INTEGER NOT NULL,
+                    tg_message_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT
+                );
+                INSERT INTO admins (tg_user_id, display_tag, role) VALUES (1, 'Владелец', 'owner');
+                INSERT INTO admins (tg_user_id, display_tag, role) VALUES (2, 'владелец', 'admin');
+                INSERT INTO admins (tg_user_id, display_tag, role) VALUES (3, '#Третий', 'admin');
+                INSERT INTO categories (name, slug, is_system_reserved) VALUES ('Поддержка', 'support', 0);
+                INSERT INTO messages (ticket_id, sender_type, sender_admin_id, tg_chat_id, tg_message_id, kind, text)
+                VALUES (1, 'admin', 2, 111, 42, 'text', 'старый ответ');
+                """
+            )
+            await conn.commit()
+
+            await database.run_migrations(conn)
+
+            admin_cols = {
+                row[1] for row in await (await conn.execute("PRAGMA table_info(admins)")).fetchall()
+            }
+            category_cols = {
+                row[1]
+                for row in await (await conn.execute("PRAGMA table_info(categories)")).fetchall()
+            }
+            message_cols = {
+                row[1] for row in await (await conn.execute("PRAGMA table_info(messages)")).fetchall()
+            }
+            self.assertIn("is_active", admin_cols)
+            self.assertIn("is_active", category_cols)
+            self.assertIn("sender_tag_snapshot", message_cols)
+
+            dup_cursor = await conn.execute(
+                "SELECT COUNT(*) FROM (SELECT display_tag FROM admins GROUP BY display_tag HAVING COUNT(*) > 1)"
+            )
+            self.assertEqual((await dup_cursor.fetchone())[0], 0)
+
+            second = await (await conn.execute("SELECT display_tag FROM admins WHERE id = 2")).fetchone()
+            self.assertTrue(second[0].casefold().startswith("владелец_"))
+            third = await (await conn.execute("SELECT display_tag FROM admins WHERE id = 3")).fetchone()
+            self.assertEqual(third[0], "Третий")
+
+            snap = await (
+                await conn.execute("SELECT sender_tag_snapshot FROM messages WHERE id = 1")
+            ).fetchone()
+            self.assertEqual(snap[0], "владелец")
+
+            index = await (
+                await conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_admins_display_tag_unique'"
+                )
+            ).fetchone()
+            self.assertIsNotNone(index)
+        finally:
+            await conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

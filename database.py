@@ -1,0 +1,321 @@
+"""Локальное подключение к SQLite через aiosqlite и создание схемы."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import aiosqlite
+
+from config import BASE_DIR, settings
+
+logger = logging.getLogger(__name__)
+
+_conn: aiosqlite.Connection | None = None
+
+SCHEMA_SQL = """
+-- 1. Пользователи (только факт существования и бан)
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_user_id INTEGER UNIQUE NOT NULL,
+    is_banned BOOLEAN DEFAULT 0,
+    ban_reason TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2. Админы (теги, роли, отдых)
+CREATE TABLE IF NOT EXISTS admins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_user_id INTEGER UNIQUE NOT NULL,
+    display_tag TEXT NOT NULL CHECK (length(display_tag) <= 30),
+    role TEXT NOT NULL CHECK (role IN ('owner', 'co_owner', 'admin')),
+    is_on_vacation BOOLEAN DEFAULT 0,
+    is_active BOOLEAN DEFAULT 1,
+    added_by_admin_id INTEGER REFERENCES admins(id),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 3. Категории тикетов
+CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL, -- "Поддержка", "Общение", "Универсал"
+    slug TEXT UNIQUE NOT NULL, -- "support", "chat", "universal"
+    is_system_reserved BOOLEAN DEFAULT 0,
+    is_active BOOLEAN DEFAULT 1
+);
+
+-- Начальные данные категорий
+INSERT OR IGNORE INTO categories (name, slug, is_system_reserved) VALUES
+('Поддержка', 'support', 0),
+('Общение', 'chat', 0),
+('Универсал', 'universal', 1);
+
+-- 4. Связь Админ <-> Категория
+CREATE TABLE IF NOT EXISTS admin_categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    UNIQUE(admin_id, category_id)
+);
+
+-- 5. Тикеты
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_ref TEXT UNIQUE NOT NULL, -- Случайный slug для deep link (например, t_xYzAbC)
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    category_id INTEGER NOT NULL REFERENCES categories(id),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'waiting_user', 'closed')),
+    assigned_admin_id INTEGER REFERENCES admins(id), -- Кто взял в работу
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    closed_at DATETIME
+);
+
+-- 6. Сообщения (История переписки)
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+
+    sender_type TEXT NOT NULL CHECK (sender_type IN ('user', 'admin', 'system')),
+    sender_admin_id INTEGER REFERENCES admins(id),
+    sender_tag_snapshot TEXT,
+
+    tg_chat_id INTEGER NOT NULL,      -- ID чата получателя (юзер или группа)
+    tg_message_id INTEGER NOT NULL,   -- ID сообщения в этом чате
+
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'photo', 'video', 'document')),
+    text TEXT,                       -- Актуальный текст
+    caption TEXT,                    -- Подпись к медиа
+    media_file_id TEXT,              -- file_id для повторной отправки
+    media_status TEXT DEFAULT 'available', -- 'available' | 'unavailable'
+
+    original_text TEXT,              -- Текст до первой правки
+    is_edited BOOLEAN DEFAULT 0,
+    edit_count INTEGER DEFAULT 0,
+    edited_at DATETIME,
+
+    is_deleted BOOLEAN DEFAULT 0, -- Мягкое удаление админом
+    deleted_at DATETIME,
+    deleted_by_admin_id INTEGER REFERENCES admins(id),
+
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Индексы для скорости поиска
+CREATE INDEX IF NOT EXISTS idx_messages_ticket ON messages(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_messages_tg_ref ON messages(tg_chat_id, tg_message_id);
+
+-- 7. Маппинг сообщений ГРУППЫ на Тикеты (Для обработки Reply админа)
+CREATE TABLE IF NOT EXISTS group_message_mapping (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+    tg_group_chat_id INTEGER NOT NULL,      -- ID группы администрации
+    tg_group_message_id INTEGER NOT NULL,   -- ID сообщения-карточки в группе
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(tg_group_chat_id, tg_group_message_id)
+);
+
+-- 8. Варны (Админы)
+CREATE TABLE IF NOT EXISTS warnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id),
+    issued_by_admin_id INTEGER NOT NULL REFERENCES admins(id),
+    reason TEXT NOT NULL,
+    expires_at DATETIME, -- NULL если перманентный
+    is_permanent BOOLEAN DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 9. Награды (Админы)
+CREATE TABLE IF NOT EXISTS awards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id),
+    awarded_by_admin_id INTEGER NOT NULL REFERENCES admins(id),
+    title TEXT NOT NULL,
+    emoji TEXT DEFAULT '🏆',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 10. Идемпотентность Callbacks (Защита от двойных кликов)
+CREATE TABLE IF NOT EXISTS callback_idempotency (
+    callback_id TEXT PRIMARY KEY,
+    processed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def _resolve_db_path(db_path: str | Path | None) -> Path:
+    path = Path(db_path or settings.database_path)
+    if str(path) == ":memory:":
+        return path
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return path
+
+
+async def init_db(db_path: str | Path | None = None) -> aiosqlite.Connection:
+    """Открывает (один раз) соединение с файлом SQLite и возвращает его."""
+    global _conn
+    if _conn is not None:
+        return _conn
+
+    path = _resolve_db_path(db_path)
+    if str(path) != ":memory:":
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    _conn = await aiosqlite.connect(path)
+    _conn.row_factory = aiosqlite.Row
+    await _conn.execute("PRAGMA foreign_keys = ON")
+    await _conn.commit()
+    logger.info("SQLite подключена: %s", path)
+    return _conn
+
+
+async def close_db() -> None:
+    """Закрывает соединение, если оно было открыто."""
+    global _conn
+    if _conn is not None:
+        await _conn.close()
+        _conn = None
+        logger.info("Соединение SQLite закрыто")
+
+
+def get_conn() -> aiosqlite.Connection:
+    """Возвращает текущее соединение или падает, если init_db() не вызывался."""
+    if _conn is None:
+        raise RuntimeError("Соединение SQLite не инициализировано: вызовите init_db() сначала")
+    return _conn
+
+
+async def create_tables(conn: aiosqlite.Connection) -> None:
+    """Создаёт таблицы, индексы и начальные категории (идемпотентно), затем миграции."""
+    await conn.executescript(SCHEMA_SQL)
+    await conn.commit()
+    await run_migrations(conn)
+    logger.info("Схема SQLite проверена/создана")
+
+
+async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
+    cursor = await conn.execute(f"PRAGMA table_info({table})")
+    rows = await cursor.fetchall()
+    return {row[1] for row in rows}
+
+
+async def _dedupe_display_tags(conn: aiosqlite.Connection) -> None:
+    """Нормализует теги в БД (без '#') и устраняет дубли без учёта регистра."""
+    cursor = await conn.execute("SELECT id, display_tag FROM admins ORDER BY id ASC")
+    rows = await cursor.fetchall()
+    used_keys: set[str] = set()
+    updates: list[tuple[str, int]] = []
+    for admin_id, raw_tag in rows:
+        normalized = str(raw_tag or "").strip().lstrip("#") or f"admin_{admin_id}"[:30]
+        key = normalized.casefold()
+        if key not in used_keys:
+            used_keys.add(key)
+            if normalized != raw_tag:
+                updates.append((normalized, admin_id))
+            continue
+        counter = 1
+        while True:
+            suffix = f"_{admin_id}" if counter == 1 else f"_{admin_id}_{counter}"
+            base = normalized[: 30 - len(suffix)].rstrip("._-") or "admin"
+            candidate = base + suffix
+            if candidate.casefold() not in used_keys:
+                break
+            counter += 1
+        used_keys.add(candidate.casefold())
+        updates.append((candidate, admin_id))
+    for candidate, admin_id in updates:
+        await conn.execute(
+            "UPDATE admins SET display_tag = ? WHERE id = ?", (candidate, admin_id)
+        )
+    if updates:
+        await conn.commit()
+
+
+async def run_migrations(conn: aiosqlite.Connection) -> None:
+    """Аддитивные миграции существующей БД без пересоздания таблиц.
+
+    - admins.is_active / categories.is_active (мягкая деактивация)
+    - messages.sender_tag_snapshot (исторический тег отправителя)
+    - уникальный индекс на display_tag после безопасной дедупликации
+    Старые сообщения не переписываются, кроме одноразового заполнения снимка
+    текущим тегом до дедупликации.
+    """
+    if "is_active" not in await _table_columns(conn, "admins"):
+        await conn.execute("ALTER TABLE admins ADD COLUMN is_active BOOLEAN DEFAULT 1")
+    if "is_active" not in await _table_columns(conn, "categories"):
+        await conn.execute("ALTER TABLE categories ADD COLUMN is_active BOOLEAN DEFAULT 1")
+    if "sender_tag_snapshot" not in await _table_columns(conn, "messages"):
+        await conn.execute("ALTER TABLE messages ADD COLUMN sender_tag_snapshot TEXT")
+    await conn.commit()
+
+    await conn.execute(
+        """
+        UPDATE messages
+        SET sender_tag_snapshot = (
+            SELECT display_tag FROM admins WHERE admins.id = messages.sender_admin_id
+        )
+        WHERE sender_type = 'admin' AND sender_tag_snapshot IS NULL
+        """
+    )
+    await conn.commit()
+
+    await _dedupe_display_tags(conn)
+    await conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_display_tag_unique ON admins(display_tag)"
+    )
+    await conn.commit()
+
+
+async def seed_default_data(conn: aiosqlite.Connection) -> list[int]:
+    """Автоматически создаёт владельцев из OWNER_IDS и привязывает их ко всем категориям.
+
+    Операция идемпотентна: при перезапуске записи не дублируются.
+    """
+    cursor = await conn.execute("SELECT display_tag FROM admins")
+    used_tag_keys: set[str] = {
+        str(row[0]).strip().lstrip("#").casefold() for row in await cursor.fetchall()
+    }
+
+    for tg_user_id in settings.owner_ids:
+        cursor = await conn.execute(
+            "SELECT id, display_tag FROM admins WHERE tg_user_id = ?", (tg_user_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            candidate = "Владелец"
+            if candidate.casefold() in used_tag_keys:
+                candidate = f"Владелец_{tg_user_id}"[:30]
+            counter = 2
+            while candidate.casefold() in used_tag_keys:
+                suffix = f"_{tg_user_id}_{counter}"
+                candidate = ("Владелец" + suffix)[:30]
+                counter += 1
+            await conn.execute(
+                """
+                INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation, is_active)
+                VALUES (?, ?, 'owner', 0, 1)
+                """,
+                (tg_user_id, candidate),
+            )
+            used_tag_keys.add(candidate.casefold())
+            cursor = await conn.execute(
+                "SELECT id FROM admins WHERE tg_user_id = ?", (tg_user_id,)
+            )
+            row = await cursor.fetchone()
+
+        await conn.execute(
+            "UPDATE admins SET role = 'owner', is_on_vacation = 0, is_active = 1 WHERE tg_user_id = ?",
+            (tg_user_id,),
+        )
+        if row is not None:
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO admin_categories (admin_id, category_id)
+                SELECT ?, id FROM categories
+                """,
+                (row[0],),
+            )
+    await conn.commit()
+    logger.info("Initialized owner(s): %s", settings.owner_ids)
+    return list(settings.owner_ids)

@@ -1,0 +1,56 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# --- Virtualenvs ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- Secrets / environment ---
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+credentials.json
+
+# --- Databases & caches ---
+# Local SQLite database directory (runtime data, never commit)
+data/
+*.db
+*.sqlite
+*.sqlite3
+database.sqlite
+*.db-journal
+*.db-wal
+*.db-shm
+*.db.bak
+*.bak
+*.backup
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# --- Logs & temporary files ---
+*.log
+logs/
+*.tmp
+*~
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
