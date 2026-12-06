@@ -9,6 +9,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import string
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiosqlite
@@ -47,6 +48,13 @@ async def _execute(conn: aiosqlite.Connection, query: str, *params: Any) -> None
 def make_public_ref() -> str:
     """Генерирует публичный slug тикета вида t_xYzAbC12."""
     return "t_" + "".join(secrets.choice(_PUBLIC_REF_ALPHABET) for _ in range(8))
+
+
+def _normalize_username(username: str | None) -> str | None:
+    if not username:
+        return None
+    value = str(username).strip().lstrip("@")
+    return value or None
 
 
 async def ensure_user(conn: aiosqlite.Connection, tg_user_id: int) -> aiosqlite.Row:
@@ -90,19 +98,25 @@ async def get_admin_by_tg_id(conn: aiosqlite.Connection, tg_user_id: int) -> aio
 
 
 async def ensure_owner_admin(
-    conn: aiosqlite.Connection, tg_user_id: int, display_tag: str
+    conn: aiosqlite.Connection,
+    tg_user_id: int,
+    display_tag: str,
+    telegram_username: str | None = None,
 ) -> aiosqlite.Row:
     """Создаёт запись владельца из OWNER_IDS, если её ещё нет."""
     display_tag = normalize_tag_for_storage(display_tag)
+    telegram_username = _normalize_username(telegram_username)
     return await _fetchone(conn, 
         """
-        INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation, is_active)
-        VALUES (?, ?, 'owner', 0, 1)
-        ON CONFLICT (tg_user_id) DO UPDATE SET role = 'owner', is_active = 1
+        INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation, is_active, telegram_username, created_at)
+        VALUES (?, ?, 'owner', 0, 1, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT (tg_user_id) DO UPDATE SET role = 'owner', is_active = 1,
+            telegram_username = COALESCE(EXCLUDED.telegram_username, admins.telegram_username)
         RETURNING *
         """,
         tg_user_id,
         display_tag,
+        telegram_username,
     )
 
 
@@ -126,19 +140,22 @@ async def create_admin(
     tg_user_id: int,
     display_tag: str,
     role: str = "admin",
+    telegram_username: str | None = None,
 ) -> aiosqlite.Row:
     """Создаёт запись админа и возвращает её."""
     display_tag = normalize_tag_for_storage(display_tag)
+    telegram_username = _normalize_username(telegram_username)
     return await _fetchone(
         conn,
         """
-        INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation)
-        VALUES (?, ?, ?, 0)
+        INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation, telegram_username, created_at)
+        VALUES (?, ?, ?, 0, ?, CURRENT_TIMESTAMP)
         RETURNING *
         """,
         tg_user_id,
         display_tag,
         role,
+        telegram_username,
     )
 
 
@@ -154,12 +171,15 @@ async def list_admins_with_categories(conn: aiosqlite.Connection) -> list[Any]:
             a.role,
             a.is_on_vacation,
             a.is_active,
+            a.telegram_username,
+            a.inactive_count,
+            a.created_at,
             GROUP_CONCAT(c.name, ', ') AS category_names,
             COUNT(c.id) AS categories_count
         FROM admins AS a
         LEFT JOIN admin_categories AS ac ON ac.admin_id = a.id
         LEFT JOIN categories AS c ON c.id = ac.category_id
-        GROUP BY a.id, a.tg_user_id, a.display_tag, a.role, a.is_on_vacation, a.is_active
+        GROUP BY a.id, a.tg_user_id, a.display_tag, a.role, a.is_on_vacation, a.is_active, a.telegram_username, a.inactive_count, a.created_at
         ORDER BY a.id ASC
         """,
     )
@@ -274,6 +294,21 @@ async def update_admin_display_tag(
     )
 
 
+async def update_admin_username(
+    conn: aiosqlite.Connection, admin_id: int, telegram_username: str | None
+) -> aiosqlite.Row | None:
+    """Обновляет Telegram username админа, если он известен."""
+    normalized = _normalize_username(telegram_username)
+    if normalized is None:
+        return await get_admin_by_id(conn, admin_id)
+    return await _fetchone(
+        conn,
+        "UPDATE admins SET telegram_username = ? WHERE id = ? RETURNING *",
+        normalized,
+        admin_id,
+    )
+
+
 async def set_admin_active(
     conn: aiosqlite.Connection, admin_id: int, active: bool
 ) -> aiosqlite.Row | None:
@@ -367,6 +402,423 @@ async def set_category_active(
     )
 
 
+async def admin_has_category_access(
+    conn: aiosqlite.Connection, admin_id: int, category_id: int
+) -> bool:
+    """True, если админу назначена категория тикета или категория universal."""
+    value = await _fetchval(
+        conn,
+        """
+        SELECT COUNT(*)
+        FROM admin_categories AS ac
+        JOIN categories AS c ON c.id = ac.category_id
+        WHERE ac.admin_id = ? AND (ac.category_id = ? OR c.slug = 'universal')
+        """,
+        admin_id,
+        category_id,
+    )
+    return bool(value)
+
+
+async def get_admins_by_category(
+    conn: aiosqlite.Connection, category_id: int, *, include_universal: bool = False
+) -> list[aiosqlite.Row]:
+    """Администраторы категории; с include_universal — также все с universal."""
+    if include_universal:
+        return await _fetchall(
+            conn,
+            """
+            SELECT DISTINCT a.*
+            FROM admins AS a
+            JOIN admin_categories AS ac ON ac.admin_id = a.id
+            JOIN categories AS c ON c.id = ac.category_id
+            WHERE ac.category_id = ? OR c.slug = 'universal'
+            ORDER BY a.id ASC
+            """,
+            category_id,
+        )
+    return await _fetchall(
+        conn,
+        """
+        SELECT a.*
+        FROM admins AS a
+        JOIN admin_categories AS ac ON ac.admin_id = a.id
+        WHERE ac.category_id = ?
+        ORDER BY a.id ASC
+        """,
+        category_id,
+    )
+
+
+async def bind_active_panel_owners_to_category(
+    conn: aiosqlite.Connection, category_id: int
+) -> None:
+    """Привязывает новую категорию ко всем активным owner/co_owner."""
+    await _execute(
+        conn,
+        """
+        INSERT OR IGNORE INTO admin_categories (admin_id, category_id)
+        SELECT id, ? FROM admins
+        WHERE role IN ('owner', 'co_owner') AND COALESCE(is_active, 1) != 0
+        """,
+        category_id,
+    )
+
+
+async def count_admin_references(conn: aiosqlite.Connection, admin_id: int) -> int:
+    """Считает исторические ссылки на админа (тикеты, сообщения, варны, награды)."""
+    total = 0
+    for query in (
+        "SELECT COUNT(*) FROM tickets WHERE assigned_admin_id = ?",
+        "SELECT COUNT(*) FROM messages WHERE sender_admin_id = ?",
+        "SELECT COUNT(*) FROM messages WHERE deleted_by_admin_id = ?",
+        "SELECT COUNT(*) FROM warnings WHERE admin_id = ?",
+        "SELECT COUNT(*) FROM warnings WHERE issued_by_admin_id = ?",
+        "SELECT COUNT(*) FROM awards WHERE admin_id = ?",
+        "SELECT COUNT(*) FROM awards WHERE awarded_by_admin_id = ?",
+    ):
+        total += int(await _fetchval(conn, query, admin_id) or 0)
+    return total
+
+
+async def delete_admin_by_id(conn: aiosqlite.Connection, admin_id: int) -> bool:
+    """Физически удаляет админа по внутреннему id (вызывающий код проверяет ссылки)."""
+    cursor = await conn.execute("DELETE FROM admins WHERE id = ?", (admin_id,))
+    await conn.commit()
+    return cursor.rowcount > 0
+
+
+STATS_PERIODS = {"day", "week", "month", "all_time"}
+STATS_METRICS = {"messages_count", "actions_count", "tickets_taken"}
+
+
+def _validate_stats_period(period: str) -> None:
+    if period not in STATS_PERIODS:
+        raise ValueError(f"Unknown stats period: {period}")
+
+
+def _period_condition(period: str, field: str = "created_at") -> str:
+    _validate_stats_period(period)
+    if period == "all_time":
+        return "1=1"
+    expressions = {
+        "day": "datetime('now', 'start of day')",
+        "week": "datetime('now', '-6 days', 'start of day')",
+        "month": "datetime('now', 'start of month')",
+    }
+    return f"{field} >= {expressions[period]}"
+
+
+async def log_admin_activity(
+    conn: aiosqlite.Connection,
+    admin_id: int,
+    action_type: str,
+    *,
+    ticket_id: int | None = None,
+    message_id: int | None = None,
+    created_at: str | None = None,
+) -> int:
+    """Записывает действие администратора в admin_activity_log и возвращает id записи."""
+    if created_at is not None:
+        return await _fetchval(
+            conn,
+            """
+            INSERT INTO admin_activity_log (admin_id, action_type, ticket_id, message_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            admin_id,
+            action_type,
+            ticket_id,
+            message_id,
+            created_at,
+        )
+    return await _fetchval(
+        conn,
+        """
+        INSERT INTO admin_activity_log (admin_id, action_type, ticket_id, message_id)
+        VALUES (?, ?, ?, ?)
+        RETURNING id
+        """,
+        admin_id,
+        action_type,
+        ticket_id,
+        message_id,
+    )
+
+
+async def get_admin_stats(
+    conn: aiosqlite.Connection, admin_id: int, period: str = "all_time"
+) -> dict[str, Any]:
+    """Метрики одного админа за период: сообщения, действия, взятые тикеты."""
+    _validate_stats_period(period)
+    condition = _period_condition(period)
+    messages_count = await _fetchval(
+        conn,
+        f"SELECT COUNT(*) FROM messages WHERE sender_admin_id = ? AND {condition}",
+        admin_id,
+    )
+    actions_count = await _fetchval(
+        conn,
+        f"SELECT COUNT(*) FROM admin_activity_log WHERE admin_id = ? AND {condition}",
+        admin_id,
+    )
+    tickets_taken = await _fetchval(
+        conn,
+        f"""
+        SELECT COUNT(DISTINCT ticket_id)
+        FROM admin_activity_log
+        WHERE admin_id = ? AND action_type = 'take_ticket' AND ticket_id IS NOT NULL AND {condition}
+        """,
+        admin_id,
+    )
+    return {
+        "admin_id": admin_id,
+        "period": period,
+        "messages_count": int(messages_count or 0),
+        "actions_count": int(actions_count or 0),
+        "tickets_taken": int(tickets_taken or 0),
+    }
+
+
+async def get_admin_stats_breakdown(
+    conn: aiosqlite.Connection, admin_id: int
+) -> dict[str, dict[str, int]]:
+    """Разбивка по окнам -1/-7/-30 дней и за всё время: сообщения и взятые тикеты."""
+    windows: dict[str, str | None] = {
+        "day": "datetime('now', '-1 day')",
+        "week": "datetime('now', '-7 days')",
+        "month": "datetime('now', '-30 days')",
+        "all_time": None,
+    }
+    breakdown: dict[str, dict[str, int]] = {}
+    for period, since_expr in windows.items():
+        condition = "1=1" if since_expr is None else f"created_at >= {since_expr}"
+        messages = await _fetchval(
+            conn,
+            f"SELECT COUNT(*) FROM messages WHERE sender_admin_id = ? AND {condition}",
+            admin_id,
+        )
+        tickets_taken = await _fetchval(
+            conn,
+            f"""
+            SELECT COUNT(DISTINCT ticket_id)
+            FROM admin_activity_log
+            WHERE admin_id = ? AND action_type = 'take_ticket' AND ticket_id IS NOT NULL AND {condition}
+            """,
+            admin_id,
+        )
+        breakdown[period] = {
+            "messages": int(messages or 0),
+            "tickets_taken": int(tickets_taken or 0),
+        }
+    return breakdown
+
+
+async def get_all_admins_summary(
+    conn: aiosqlite.Connection, period: str = "all_time"
+) -> list[dict[str, Any]]:
+    """Сводка только по активным админам за период."""
+    _validate_stats_period(period)
+    rows = await list_admins_with_categories(conn)
+    summary: list[dict[str, Any]] = []
+    for row in rows:
+        if not (row["is_active"] if "is_active" in row.keys() else 1):
+            continue
+        stats = await get_admin_stats(conn, int(row["id"]), period)
+        summary.append(
+            {
+                "admin_id": int(row["id"]),
+                "tg_user_id": int(row["tg_user_id"]),
+                "display_tag": row["display_tag"],
+                "role": row["role"],
+                "telegram_username": row["telegram_username"],
+                **stats,
+            }
+        )
+    return summary
+
+
+async def _metric_timeline(
+    conn: aiosqlite.Connection,
+    admin_id: int,
+    metric: str,
+    period: str = "all_time",
+    granularity: str = "day",
+) -> list[dict[str, Any]]:
+    if metric not in STATS_METRICS:
+        raise ValueError(f"Unknown stats metric: {metric}")
+    _validate_stats_period(period)
+    if granularity not in {"day", "hour"}:
+        raise ValueError(f"Unknown stats granularity: {granularity}")
+    effective_granularity = granularity if granularity == "day" or period == "day" else "day"
+
+    if metric == "messages_count":
+        table, where, count_expr = "messages", "sender_admin_id = ?", "COUNT(*)"
+    elif metric == "tickets_taken":
+        table = "admin_activity_log"
+        where = "admin_id = ? AND action_type = 'take_ticket' AND ticket_id IS NOT NULL"
+        count_expr = "COUNT(DISTINCT ticket_id)"
+    else:
+        table, where, count_expr = "admin_activity_log", "admin_id = ?", "COUNT(*)"
+
+    condition = _period_condition(period)
+    bucket_expr = (
+        "strftime('%Y-%m-%d %H:00', created_at)"
+        if effective_granularity == "hour"
+        else "date(created_at)"
+    )
+    rows = await _fetchall(
+        conn,
+        f"SELECT {bucket_expr} AS bucket, {count_expr} AS value FROM {table} WHERE {where} AND {condition} GROUP BY bucket ORDER BY bucket ASC",
+        admin_id,
+    )
+    values_by_bucket = {str(row[0]): int(row[1] or 0) for row in rows}
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if effective_granularity == "hour":
+        start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
+        buckets = [start + timedelta(hours=i) for i in range(24)]
+        return [
+            {
+                "label": bucket.strftime("%H:%M"),
+                "value": values_by_bucket.get(bucket.strftime("%Y-%m-%d %H:00"), 0),
+                "bucket": bucket.strftime("%Y-%m-%d %H:00"),
+            }
+            for bucket in buckets
+        ]
+
+    today = now.date()
+    if period == "day":
+        start_date = today
+    elif period == "week":
+        start_date = today - timedelta(days=6)
+    elif period == "month":
+        start_date = today.replace(day=1)
+    else:
+        min_bucket = await _fetchval(conn, f"SELECT MIN(date(created_at)) FROM {table} WHERE {where}", admin_id)
+        if min_bucket:
+            start_date = datetime.fromisoformat(str(min_bucket)[:10]).date()
+        else:
+            start_date = today
+
+    timeline: list[dict[str, Any]] = []
+    current = start_date
+    while current <= today:
+        key = current.isoformat()
+        timeline.append(
+            {
+                "label": current.strftime("%d.%m"),
+                "value": values_by_bucket.get(key, 0),
+                "bucket": key,
+            }
+        )
+        current += timedelta(days=1)
+    return timeline
+
+
+async def get_activity_timeline(
+    conn: aiosqlite.Connection,
+    admin_id: int,
+    period: str = "all_time",
+    granularity: str = "day",
+) -> list[dict[str, Any]]:
+    """Точки временной линии активности (действия) для графика."""
+    return await _metric_timeline(conn, admin_id, "actions_count", period, granularity)
+
+
+async def get_chart_data(
+    conn: aiosqlite.Connection,
+    admin_id: int,
+    metric: str = "actions_count",
+    period: str = "all_time",
+    granularity: str = "day",
+) -> dict[str, Any]:
+    """Готовые данные для будущего графика без генерации изображения на этом этапе."""
+    if metric not in STATS_METRICS:
+        raise ValueError(f"Unknown stats metric: {metric}")
+    points = await _metric_timeline(conn, admin_id, metric, period, granularity)
+    return {
+        "labels": [point["label"] for point in points],
+        "values": [int(point["value"]) for point in points],
+        "metric": metric,
+        "period": period,
+        "palette": {"bg": "#1a2f2f", "bars": ["#9ccc65", "#dce775", "#fff176"]},
+    }
+
+
+async def get_admin_by_telegram_username(
+    conn: aiosqlite.Connection, telegram_username: str
+) -> aiosqlite.Row | None:
+    """Возвращает админа по Telegram username без учёта регистра и ведущего '@'."""
+    target = _normalize_username(telegram_username)
+    if target is None:
+        return None
+    target_key = target.casefold()
+    rows = await _fetchall(conn, "SELECT * FROM admins ORDER BY id ASC")
+    for row in rows:
+        if (_normalize_username(row["telegram_username"]) or "").casefold() == target_key:
+            return row
+    return None
+
+
+async def list_assigned_tickets(
+    conn: aiosqlite.Connection, admin_id: int, *, limit: int = 5, offset: int = 0
+) -> list[Any]:
+    """Тикеты, назначенные админу: сначала активные, внутри — по последнему сообщению."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT
+            t.id,
+            t.public_ref,
+            t.category_id,
+            t.status,
+            t.created_at,
+            t.closed_at,
+            c.name AS category_name,
+            c.slug AS category_slug,
+            MAX(m.created_at) AS last_message_at,
+            COUNT(m.id) AS messages_count
+        FROM tickets AS t
+        JOIN categories AS c ON c.id = t.category_id
+        LEFT JOIN messages AS m ON m.ticket_id = t.id
+        WHERE t.assigned_admin_id = ?
+        GROUP BY t.id, t.public_ref, t.category_id, t.status, t.created_at, t.closed_at, c.name, c.slug
+        ORDER BY
+            CASE t.status
+                WHEN 'in_progress' THEN 0
+                WHEN 'waiting_user' THEN 1
+                WHEN 'open' THEN 2
+                ELSE 3
+            END,
+            COALESCE(MAX(m.created_at), t.created_at) DESC,
+            t.id DESC
+        LIMIT ? OFFSET ?
+        """,
+        admin_id,
+        limit,
+        offset,
+    )
+
+
+async def count_assigned_tickets(conn: aiosqlite.Connection, admin_id: int) -> int:
+    """Общее число тикетов, назначенных админу (для пагинации)."""
+    value = await _fetchval(
+        conn, "SELECT COUNT(*) FROM tickets WHERE assigned_admin_id = ?", admin_id
+    )
+    return int(value or 0)
+
+
+async def get_ticket_messages(conn: aiosqlite.Connection, ticket_id: int) -> list[Any]:
+    """История сообщений тикета в хронологическом порядке."""
+    return await _fetchall(
+        conn,
+        "SELECT * FROM messages WHERE ticket_id = ? ORDER BY created_at ASC, id ASC",
+        ticket_id,
+    )
+
+
 async def create_ticket(
     conn: aiosqlite.Connection,
     *,
@@ -450,20 +902,23 @@ async def get_latest_open_ticket_id_for_user(conn: aiosqlite.Connection, user_id
 async def assign_ticket(
     conn: aiosqlite.Connection, ticket_id: int, admin_id: int
 ) -> aiosqlite.Row | None:
-    """Назначает тикет админу, только если он ещё свободен или уже его."""
-    return await _fetchone(conn, 
+    """Атомарно назначает свободный тикет админу; занятый тикет не меняет владельца.
+
+    Повторное назначение (в т.ч. тем же админом) возвращает None, чтобы вызывающий
+    код мог отличить первый успешный захват от повторного нажатия.
+    """
+    return await _fetchone(conn,
         """
         UPDATE tickets
         SET assigned_admin_id = ?,
             status = 'in_progress'
         WHERE id = ?
           AND status <> 'closed'
-          AND (assigned_admin_id IS NULL OR assigned_admin_id = ?)
+          AND assigned_admin_id IS NULL
         RETURNING *
         """,
         admin_id,
         ticket_id,
-        admin_id,
     )
 
 
@@ -587,3 +1042,280 @@ async def try_mark_callback_processed(conn: aiosqlite.Connection, callback_id: s
         callback_id,
     )
     return value is not None
+
+
+# --- Модерация: баны пользователей, варны и муты админов, аудит ---
+
+
+def moderation_now() -> datetime:
+    """Текущее UTC-время без tzinfo — формат CURRENT_TIMESTAMP в SQLite."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def format_db_datetime(value: datetime) -> str:
+    """Форматирует datetime в строку 'YYYY-MM-DD HH:MM:SS' для DATETIME-колонок."""
+    return value.strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def is_user_banned(conn: aiosqlite.Connection, tg_user_id: int) -> bool:
+    """True, если пользователь забанен и срок бана не истёк (истёкший бан снимается лениво)."""
+    user = await get_user_by_tg_id(conn, tg_user_id)
+    if user is None or not user["is_banned"]:
+        return False
+    expires_at = user["ban_expires_at"] if "ban_expires_at" in user.keys() else None
+    if expires_at and str(expires_at) <= format_db_datetime(moderation_now()):
+        await clear_user_ban(conn, tg_user_id)
+        return False
+    return True
+
+
+async def set_user_ban(
+    conn: aiosqlite.Connection,
+    tg_user_id: int,
+    *,
+    reason: str,
+    expires_at: datetime | None,
+) -> aiosqlite.Row:
+    """Банит пользователя (создаёт запись при отсутствии); expires_at=None — перманентный бан."""
+    await ensure_user(conn, tg_user_id)
+    return await _fetchone(
+        conn,
+        """
+        UPDATE users SET is_banned = 1, ban_reason = ?, ban_expires_at = ?
+        WHERE tg_user_id = ? RETURNING *
+        """,
+        reason or None,
+        format_db_datetime(expires_at) if expires_at is not None else None,
+        tg_user_id,
+    )
+
+
+async def clear_user_ban(conn: aiosqlite.Connection, tg_user_id: int) -> aiosqlite.Row | None:
+    """Снимает бан пользователя; возвращает обновлённую запись или None."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE users SET is_banned = 0, ban_reason = NULL, ban_expires_at = NULL
+        WHERE tg_user_id = ? RETURNING *
+        """,
+        tg_user_id,
+    )
+
+
+async def list_banned_users(conn: aiosqlite.Connection) -> list[aiosqlite.Row]:
+    """Активно забаненные пользователи (срок не истёк), свежие первыми."""
+    now = format_db_datetime(moderation_now())
+    return await _fetchall(
+        conn,
+        """
+        SELECT * FROM users
+        WHERE is_banned != 0 AND (ban_expires_at IS NULL OR ban_expires_at > ?)
+        ORDER BY id DESC
+        """,
+        now,
+    )
+
+
+async def close_open_tickets_by_user(conn: aiosqlite.Connection, user_id: int) -> int:
+    """Закрывает все незакрытые тикеты пользователя как закрытые модерацией."""
+    cursor = await conn.execute(
+        """
+        UPDATE tickets
+        SET status = 'closed', closed_at = CURRENT_TIMESTAMP,
+            closed_reason = 'closed_by_moderation'
+        WHERE user_id = ? AND status <> 'closed'
+        """,
+        (user_id,),
+    )
+    await conn.commit()
+    return int(cursor.rowcount or 0)
+
+
+async def return_admin_tickets_to_pool(conn: aiosqlite.Connection, admin_id: int) -> int:
+    """Возвращает назначенные админу открытые тикеты (in_progress/waiting_user) в общий пул."""
+    cursor = await conn.execute(
+        """
+        UPDATE tickets SET status = 'open', assigned_admin_id = NULL
+        WHERE assigned_admin_id = ? AND status IN ('in_progress', 'waiting_user')
+        """,
+        (admin_id,),
+    )
+    await conn.commit()
+    return int(cursor.rowcount or 0)
+
+
+async def issue_admin_warning(
+    conn: aiosqlite.Connection,
+    *,
+    admin_id: int,
+    issued_by_admin_id: int,
+    reason: str,
+    expires_at: datetime | None,
+) -> aiosqlite.Row:
+    """Создаёт предупреждение в существующей таблице warnings; expires_at=None — перманентное."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO warnings (admin_id, issued_by_admin_id, reason, expires_at, is_permanent)
+        VALUES (?, ?, ?, ?, ?)
+        RETURNING *
+        """,
+        admin_id,
+        issued_by_admin_id,
+        reason,
+        format_db_datetime(expires_at) if expires_at is not None else None,
+        1 if expires_at is None else 0,
+    )
+
+
+async def list_active_admin_warnings(
+    conn: aiosqlite.Connection, admin_id: int
+) -> list[aiosqlite.Row]:
+    """Активные предупреждения админа (перманентные или с expires_at в будущем)."""
+    now = format_db_datetime(moderation_now())
+    return await _fetchall(
+        conn,
+        """
+        SELECT * FROM warnings
+        WHERE admin_id = ? AND (expires_at IS NULL OR expires_at > ?)
+        ORDER BY created_at ASC, id ASC
+        """,
+        admin_id,
+        now,
+    )
+
+
+async def count_active_admin_warnings(conn: aiosqlite.Connection, admin_id: int) -> int:
+    """Число активных предупреждений админа."""
+    return len(await list_active_admin_warnings(conn, admin_id))
+
+
+async def clear_admin_warning(conn: aiosqlite.Connection, warning_id: int) -> bool:
+    """Снимает одно предупреждение (expires_at уходит в прошлое), не удаляя историю."""
+    cursor = await conn.execute(
+        "UPDATE warnings SET expires_at = ? WHERE id = ?",
+        (format_db_datetime(moderation_now()), warning_id),
+    )
+    await conn.commit()
+    return cursor.rowcount > 0
+
+
+async def list_all_active_warnings(conn: aiosqlite.Connection) -> list[Any]:
+    """Все активные предупреждения с тегами цели и выдавшего — для панели владельца."""
+    now = format_db_datetime(moderation_now())
+    return await _fetchall(
+        conn,
+        """
+        SELECT w.*, a.display_tag AS target_tag, a.tg_user_id AS target_tg_id,
+               b.display_tag AS issuer_tag
+        FROM warnings AS w
+        JOIN admins AS a ON a.id = w.admin_id
+        LEFT JOIN admins AS b ON b.id = w.issued_by_admin_id
+        WHERE w.expires_at IS NULL OR w.expires_at > ?
+        ORDER BY w.created_at ASC, w.id ASC
+        """,
+        now,
+    )
+
+
+async def end_admin_mutes(conn: aiosqlite.Connection, admin_id: int) -> int:
+    """Завершает активные муты админа (ручное снятие); возвращает число закрытых записей."""
+    cursor = await conn.execute(
+        "UPDATE admin_mutes SET is_active = 0 WHERE admin_id = ? AND is_active != 0",
+        (admin_id,),
+    )
+    await conn.commit()
+    return int(cursor.rowcount or 0)
+
+
+async def create_admin_mute(
+    conn: aiosqlite.Connection,
+    *,
+    admin_id: int,
+    issued_by_admin_id: int,
+    reason: str,
+    ends_at: datetime,
+) -> aiosqlite.Row:
+    """Создаёт мут админа; предыдущие активные муты закрываются."""
+    await end_admin_mutes(conn, admin_id)
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO admin_mutes (admin_id, issued_by_admin_id, reason, ends_at, is_active)
+        VALUES (?, ?, ?, ?, 1)
+        RETURNING *
+        """,
+        admin_id,
+        issued_by_admin_id,
+        reason or None,
+        format_db_datetime(ends_at),
+    )
+
+
+async def get_active_admin_mute(
+    conn: aiosqlite.Connection, admin_id: int
+) -> aiosqlite.Row | None:
+    """Активный мут админа (is_active и ends_at в будущем) или None."""
+    now = format_db_datetime(moderation_now())
+    return await _fetchone(
+        conn,
+        """
+        SELECT * FROM admin_mutes
+        WHERE admin_id = ? AND is_active != 0 AND ends_at > ?
+        ORDER BY ends_at DESC, id DESC LIMIT 1
+        """,
+        admin_id,
+        now,
+    )
+
+
+async def is_admin_muted(conn: aiosqlite.Connection, admin_id: int) -> bool:
+    """True, если у админа есть активный мут."""
+    return await get_active_admin_mute(conn, admin_id) is not None
+
+
+async def list_all_active_mutes(conn: aiosqlite.Connection) -> list[Any]:
+    """Все активные муты с тегами цели и выдавшего — для панели владельца."""
+    now = format_db_datetime(moderation_now())
+    return await _fetchall(
+        conn,
+        """
+        SELECT m.*, a.display_tag AS target_tag, a.tg_user_id AS target_tg_id,
+               b.display_tag AS issuer_tag
+        FROM admin_mutes AS m
+        JOIN admins AS a ON a.id = m.admin_id
+        LEFT JOIN admins AS b ON b.id = m.issued_by_admin_id
+        WHERE m.is_active != 0 AND m.ends_at > ?
+        ORDER BY m.ends_at ASC, m.id ASC
+        """,
+        now,
+    )
+
+
+async def log_moderation_action(
+    conn: aiosqlite.Connection,
+    *,
+    actor_admin_id: int | None,
+    action: str,
+    target_type: str,
+    target_admin_id: int | None = None,
+    target_tg_user_id: int | None = None,
+    reason: str = "",
+) -> int:
+    """Пишет запись аудита модерации и возвращает id записи."""
+    value = await _fetchval(
+        conn,
+        """
+        INSERT INTO moderation_logs
+            (actor_admin_id, action, target_type, target_admin_id, target_tg_user_id, reason)
+        VALUES (?, ?, ?, ?, ?, ?)
+        RETURNING id
+        """,
+        actor_admin_id,
+        action,
+        target_type,
+        target_admin_id,
+        target_tg_user_id,
+        reason or None,
+    )
+    return int(value or 0)

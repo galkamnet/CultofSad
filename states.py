@@ -6,6 +6,7 @@ from aiogram.fsm.state import State, StatesGroup
 class TicketCreation(StatesGroup):
     """Состояния пошагового создания обращения."""
 
+    selecting_category = State()
     waiting_message = State()
 
 
@@ -19,3 +20,15 @@ class OwnerPanel(StatesGroup):
     waiting_category_name = State()
     waiting_category_slug = State()
     waiting_category_rename = State()
+
+
+class OwnerStatsMenu(StatesGroup):
+    """Состояние меню статистики администрации."""
+
+    menu = State()
+
+
+class AdminPanelStates(StatesGroup):
+    """Состояния панели обычного администратора."""
+
+    waiting_reply_text = State()

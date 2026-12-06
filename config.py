@@ -10,10 +10,14 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env", override=False)
+
+DEFAULT_CHANNEL_URL = "https://t.me/CU666LTssaDD"
+DEFAULT_RULES_POST_URL = "https://t.me/CULTOFTHESADER/3"
+DEFAULT_SUPPORT_USERNAME = "@TEH33helL7bot"
 
 
 class Settings(BaseModel):
@@ -27,6 +31,16 @@ class Settings(BaseModel):
     owner_ids: list[int] = Field(
         default_factory=list, description="ID владельцев, перечисленные через запятую"
     )
+    channel_url: str = Field(
+        default=DEFAULT_CHANNEL_URL, description="Ссылка на основной канал CULT OF THE SAD"
+    )
+    rules_post_url: str = Field(
+        default=DEFAULT_RULES_POST_URL, description="Ссылка на пост с правилами сервиса"
+    )
+    support_username: str = Field(
+        default=DEFAULT_SUPPORT_USERNAME,
+        description="Username технической поддержки для подачи заявки в админы",
+    )
 
     @field_validator("bot_token")
     @classmethod
@@ -35,6 +49,16 @@ class Settings(BaseModel):
         if not value or "your_bot_token_here" in value:
             raise ValueError("BOT_TOKEN не задан или остался плейсхолдером из .env.example")
         return value
+
+    @field_validator("channel_url", "rules_post_url", "support_username")
+    @classmethod
+    def _strip_welcome_links(cls, value: str, info: ValidationInfo) -> str:
+        defaults = {
+            "channel_url": DEFAULT_CHANNEL_URL,
+            "rules_post_url": DEFAULT_RULES_POST_URL,
+            "support_username": DEFAULT_SUPPORT_USERNAME,
+        }
+        return str(value).strip() or defaults.get(info.field_name or "", "")
 
     @field_validator("database_path")
     @classmethod
@@ -74,6 +98,9 @@ def load_settings() -> Settings:
         database_path=os.getenv("DATABASE_PATH", "./data/bot.db"),
         admin_group_id=int(os.environ["ADMIN_GROUP_ID"]),
         owner_ids=os.environ.get("OWNER_IDS", ""),
+        channel_url=os.getenv("CHANNEL_URL", DEFAULT_CHANNEL_URL),
+        rules_post_url=os.getenv("RULES_POST_URL", DEFAULT_RULES_POST_URL),
+        support_username=os.getenv("SUPPORT_USERNAME", DEFAULT_SUPPORT_USERNAME),
     )
 
 

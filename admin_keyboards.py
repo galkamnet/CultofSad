@@ -1,0 +1,120 @@
+"""Inline-клавиатуры панели обычного администратора."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from utils import _field
+
+ADMIN_TICKETS_PAGE_SIZE = 5
+STATS_PERIODS = ("day", "week", "month", "all_time")
+STATS_PERIOD_LABELS = {
+    "day": "День",
+    "week": "Неделя",
+    "month": "Месяц",
+    "all_time": "Весь период",
+}
+STATS_METRICS = ("actions_count", "messages_count", "tickets_taken")
+STATS_METRIC_LABELS = {
+    "actions_count": "Активность",
+    "messages_count": "Сообщения",
+    "tickets_taken": "Взятые тикеты",
+}
+
+
+def _button(text: str, callback_data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=callback_data)
+
+
+def admin_main_keyboard() -> InlineKeyboardMarkup:
+    """Главное меню панели администратора."""
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("📋 Мои тикеты", "ap:tickets:0"))
+    builder.row(_button("📊 Моя статистика", "ap:stats:all_time:actions_count"))
+    builder.row(_button("👤 Мой профиль", "ap:profile"))
+    builder.row(_button("🔙 Выход", "ap:exit"))
+    return builder.as_markup()
+
+
+def tickets_keyboard(rows: Any, *, page: int, total_pages: int) -> InlineKeyboardMarkup:
+    """Список назначенных тикетов с пагинацией."""
+    builder = InlineKeyboardBuilder()
+    markers = {
+        "open": "🟢",
+        "in_progress": "🔵",
+        "waiting_user": "🟡",
+        "closed": "⚪",
+    }
+    for row in rows or []:
+        status = str(_field(row, "status", "open"))
+        date_value = _field(row, "last_message_at") or _field(row, "created_at") or "—"
+        label = f"{markers.get(status, '⚪')} {_field(row, 'public_ref')} • {_field(row, 'category_name')} • {str(date_value)[:10]}"
+        builder.row(_button(label, f"ap:ticket:{_field(row, 'id')}"))
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(_button("⬅️ Назад", f"ap:tickets:{page - 1}"))
+    if page + 1 < total_pages:
+        nav.append(_button("➡️ Вперёд", f"ap:tickets:{page + 1}"))
+    if nav:
+        builder.row(*nav)
+    builder.row(_button("⬅️ В меню", "ap:menu"))
+    return builder.as_markup()
+
+
+def ticket_detail_keyboard(ticket_id: int, *, assigned_to_current: bool) -> InlineKeyboardMarkup:
+    """Кнопки диалога тикета: ответ, закрытие только для назначенного админа."""
+    builder = InlineKeyboardBuilder()
+    if assigned_to_current:
+        builder.row(_button("✍️ Ответить", f"ap:reply:{ticket_id}"))
+        builder.row(_button("✅ Закрыть тикет", f"ap:close:{ticket_id}"))
+    builder.row(_button("🔙 Назад к списку", "ap:tickets:0"))
+    builder.row(_button("⬅️ В меню", "ap:menu"))
+    return builder.as_markup()
+
+
+def confirm_close_keyboard(ticket_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("✅ Подтвердить закрытие", f"ap:confirm_close:{ticket_id}"))
+    builder.row(_button("↩️ Отмена", f"ap:ticket:{ticket_id}"))
+    return builder.as_markup()
+
+
+def stats_period_keyboard(
+    admin_id: int | None, *, period: str, metric: str
+) -> InlineKeyboardMarkup:
+    """Кнопки периода и метрики статистики (admin_id=None — своя статистика вызывающего)."""
+    builder = InlineKeyboardBuilder()
+    period_buttons = [
+        _button(
+            f"✓ {label}" if value == period else label,
+            f"ap:stats_admin:{admin_id}:{value}:{metric}" if admin_id is not None else f"ap:stats:{value}:{metric}",
+        )
+        for value, label in STATS_PERIOD_LABELS.items()
+    ]
+    builder.row(*period_buttons)
+    metric_buttons = [
+        _button(
+            f"✓ {label}" if value == metric else label,
+            f"ap:stats_admin:{admin_id}:{period}:{value}" if admin_id is not None else f"ap:stats:{period}:{value}",
+        )
+        for value, label in STATS_METRIC_LABELS.items()
+    ]
+    builder.row(*metric_buttons)
+    builder.row(_button("⬅️ В меню", "ap:menu"))
+    return builder.as_markup()
+
+
+def profile_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("📊 Моя статистика", "ap:stats:all_time:actions_count"))
+    builder.row(_button("⬅️ В меню", "ap:menu"))
+    return builder.as_markup()
+
+
+def back_keyboard(back_data: str = "ap:menu") -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("⬅️ Назад", back_data))
+    return builder.as_markup()

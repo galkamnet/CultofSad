@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ import database  # noqa: E402
 import repositories as repo  # noqa: E402
 from config import settings  # noqa: E402
 from handlers import (  # noqa: E402
+    _admin_can_access_ticket,
     _admin_reply_prefix,
     _sanitize_display_tag,
     _ticket_card_text,
@@ -32,7 +34,8 @@ from handlers import (  # noqa: E402
 from keyboards import categories_keyboard, ticket_card_keyboard  # noqa: E402
 from main import build_dispatcher  # noqa: E402
 from models import format_display_tag, is_valid_display_tag  # noqa: E402
-from owner_handlers import IsOwnerFilter, _format_admin_list  # noqa: E402
+from owner_handlers import IsOwnerFilter, _blocked_by_owner_protection, _format_admin_list  # noqa: E402
+from utils import _field  # noqa: E402
 
 
 class FakeCursor:
@@ -112,6 +115,7 @@ class TestPureHelpers(unittest.TestCase):
         categories = [
             {"slug": "support", "name": "Поддержка"},
             SimpleNamespace(slug="chat", name="Общение"),
+            {"slug": "old", "name": "Старая", "is_active": 0},
         ]
         kb = categories_keyboard(categories)
         callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
@@ -136,6 +140,12 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(format_display_tag("Призрак"), "#Призрак")
         self.assertEqual(format_display_tag("#Призрак"), "#Призрак")
         self.assertEqual(format_display_tag("##Призрак"), "#Призрак")
+
+    def test_utils_field(self) -> None:
+        self.assertEqual(_field({"a": 1}, "a"), 1)
+        self.assertEqual(_field(SimpleNamespace(a=2), "a"), 2)
+        self.assertEqual(_field({"a": 1}, "missing", "fallback"), "fallback")
+        self.assertIsNone(_field(None, "a"))
 
     def test_format_admin_list(self) -> None:
         rows = [
@@ -191,7 +201,19 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("999999", card)
         self.assertNotIn("secretname", card)
+        self.assertNotIn("Пользователь:", card)
         self.assertIn("Тикет t_abc12345", card)
+        assigned_card = _ticket_card_text(
+            {
+                "public_ref": "t_abc12345",
+                "category_name": "Поддержка",
+                "status": "in_progress",
+                "assigned_admin_tag": "#Soul",
+            }
+        )
+        self.assertIn("Взял в работу: #Soul", assigned_card)
+        self.assertIn("Статус: В работе", assigned_card)
+        self.assertNotIn("##Soul", assigned_card)
 
     async def test_try_mark_callback_processed(self) -> None:
         conn = FakeConn()
@@ -311,6 +333,89 @@ class TestSQLiteIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await repo.delete_admin_by_tg_id(self.conn, 555))
         self.assertIsNone(await repo.get_admin_by_tg_id(self.conn, 555))
 
+    async def test_sqlite_wal_and_busy_timeout(self) -> None:
+        journal = await (await self.conn.execute("PRAGMA journal_mode")).fetchone()
+        busy = await (await self.conn.execute("PRAGMA busy_timeout")).fetchone()
+        self.assertEqual(str(journal[0]).lower(), "wal")
+        self.assertEqual(int(busy[0]), 5000)
+
+    async def test_admin_activity_stats_periods_and_chart(self) -> None:
+        admin = await repo.create_admin(
+            self.conn,
+            tg_user_id=555,
+            display_tag="StatsTag",
+            role="admin",
+            telegram_username="@StatsUser",
+        )
+        self.assertEqual(admin["telegram_username"], "StatsUser")
+        self.assertIsNotNone(admin["created_at"])
+
+        support = await repo.get_category_by_slug(self.conn, "support")
+        user = await repo.ensure_user(self.conn, 111)
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=support["id"]
+        )
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        old = (now - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
+
+        await repo.log_admin_activity(self.conn, admin["id"], "take_ticket", ticket_id=ticket["id"])
+        await repo.insert_message(
+            self.conn,
+            ticket_id=ticket["id"],
+            sender_type="admin",
+            sender_admin_id=admin["id"],
+            sender_tag_snapshot="StatsTag",
+            tg_chat_id=111,
+            tg_message_id=9001,
+            kind="text",
+            text="сегодня",
+        )
+        await repo.log_admin_activity(
+            self.conn, admin["id"], "reply", ticket_id=ticket["id"], created_at=yesterday
+        )
+        await repo.log_admin_activity(
+            self.conn, admin["id"], "take_ticket", ticket_id=ticket["id"], created_at=old
+        )
+
+        day = await repo.get_admin_stats(self.conn, admin["id"], "day")
+        self.assertEqual((day["messages_count"], day["actions_count"], day["tickets_taken"]), (1, 1, 1))
+        week = await repo.get_admin_stats(self.conn, admin["id"], "week")
+        self.assertEqual((week["messages_count"], week["actions_count"], week["tickets_taken"]), (1, 2, 1))
+        month = await repo.get_admin_stats(self.conn, admin["id"], "month")
+        self.assertEqual(month["actions_count"], 2)
+        all_time = await repo.get_admin_stats(self.conn, admin["id"], "all_time")
+        self.assertEqual((all_time["messages_count"], all_time["actions_count"], all_time["tickets_taken"]), (1, 3, 1))
+
+        chart = await repo.get_chart_data(self.conn, admin["id"], "actions_count", "month")
+        self.assertEqual(chart["palette"], {"bg": "#1a2f2f", "bars": ["#9ccc65", "#dce775", "#fff176"]})
+        self.assertEqual(chart["labels"][-1], now.strftime("%d.%m"))
+        self.assertEqual(chart["values"][-1], 1)
+        self.assertGreaterEqual(len(chart["labels"]), 2)
+
+        inactive = await repo.create_admin(
+            self.conn, tg_user_id=666, display_tag="InactiveStats", role="admin"
+        )
+        await repo.log_admin_activity(self.conn, inactive["id"], "other")
+        await repo.set_admin_active(self.conn, inactive["id"], False)
+        summary_ids = {
+            item["tg_user_id"] for item in await repo.get_all_admins_summary(self.conn, "all_time")
+        }
+        self.assertIn(555, summary_ids)
+        self.assertNotIn(666, summary_ids)
+
+        empty_admin = await repo.create_admin(
+            self.conn, tg_user_id=777, display_tag="EmptyStats", role="admin"
+        )
+        empty_stats = await repo.get_admin_stats(self.conn, empty_admin["id"], "day")
+        self.assertEqual(
+            (empty_stats["messages_count"], empty_stats["actions_count"], empty_stats["tickets_taken"]),
+            (0, 0, 0),
+        )
+        empty_chart = await repo.get_chart_data(self.conn, empty_admin["id"], "actions_count", "day")
+        self.assertEqual(empty_chart["values"], [0])
+
     async def test_panel_access_roles(self) -> None:
         await database.seed_default_data(self.conn)
         await repo.create_admin(self.conn, tg_user_id=333, display_tag="CoSoul", role="co_owner")
@@ -330,6 +435,118 @@ class TestSQLiteIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await owner_filter(msg(444)))
         self.assertFalse(await owner_filter(msg(555)))
         self.assertFalse(await owner_filter(msg(999999)))
+
+    async def test_assign_ticket_atomic_first_only(self) -> None:
+        support = await repo.get_category_by_slug(self.conn, "support")
+        admin_a = await repo.create_admin(
+            self.conn, tg_user_id=555, display_tag="TagA", role="admin"
+        )
+        admin_b = await repo.create_admin(
+            self.conn, tg_user_id=556, display_tag="TagB", role="admin"
+        )
+        await repo.insert_admin_categories(
+            self.conn, admin_a["id"], [support["id"]]
+        )
+        await repo.insert_admin_categories(
+            self.conn, admin_b["id"], [support["id"]]
+        )
+        user = await repo.ensure_user(self.conn, 111)
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=support["id"]
+        )
+
+        first = await repo.assign_ticket(self.conn, ticket["id"], admin_a["id"])
+        self.assertIsNotNone(first)
+        self.assertEqual(first["assigned_admin_id"], admin_a["id"])
+        self.assertEqual(first["status"], "in_progress")
+
+        self.assertIsNone(await repo.assign_ticket(self.conn, ticket["id"], admin_b["id"]))
+        self.assertIsNone(await repo.assign_ticket(self.conn, ticket["id"], admin_a["id"]))
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["assigned_admin_id"], admin_a["id"])
+
+        closed_ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=support["id"]
+        )
+        await repo.close_ticket(self.conn, closed_ticket["id"])
+        self.assertIsNone(
+            await repo.assign_ticket(self.conn, closed_ticket["id"], admin_a["id"])
+        )
+        closed_details = await repo.get_ticket_details(self.conn, closed_ticket["id"])
+        self.assertIsNone(closed_details["assigned_admin_id"])
+        self.assertEqual(closed_details["status"], "closed")
+
+    async def test_category_access_universal_and_references(self) -> None:
+        support = await repo.get_category_by_slug(self.conn, "support")
+        chat = await repo.get_category_by_slug(self.conn, "chat")
+        universal = await repo.get_category_by_slug(self.conn, "universal")
+        admin = await repo.create_admin(
+            self.conn, tg_user_id=555, display_tag="SupportOnly", role="admin"
+        )
+        await repo.insert_admin_categories(self.conn, admin["id"], [support["id"]])
+
+        self.assertTrue(await repo.admin_has_category_access(self.conn, admin["id"], support["id"]))
+        self.assertFalse(await repo.admin_has_category_access(self.conn, admin["id"], chat["id"]))
+
+        user = await repo.ensure_user(self.conn, 111)
+        support_ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=support["id"]
+        )
+        chat_ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=chat["id"]
+        )
+        self.assertTrue(await _admin_can_access_ticket(self.conn, admin, support_ticket))
+        self.assertFalse(await _admin_can_access_ticket(self.conn, admin, chat_ticket))
+
+        await repo.add_admin_category(self.conn, admin["id"], universal["id"])
+        self.assertTrue(await _admin_can_access_ticket(self.conn, admin, chat_ticket))
+        direct_ids = {
+            row["tg_user_id"]
+            for row in await repo.get_admins_by_category(self.conn, support["id"])
+        }
+        effective_ids = {
+            row["tg_user_id"]
+            for row in await repo.get_admins_by_category(
+                self.conn, chat["id"], include_universal=True
+            )
+        }
+        self.assertIn(555, direct_ids)
+        self.assertIn(555, effective_ids)
+
+        await repo.remove_admin_category(self.conn, admin["id"], universal["id"])
+        fresh = await repo.create_admin(
+            self.conn, tg_user_id=666, display_tag="NoRefs", role="admin"
+        )
+        self.assertEqual(await repo.count_admin_references(self.conn, fresh["id"]), 0)
+        self.assertTrue(await repo.delete_admin_by_id(self.conn, fresh["id"]))
+
+        with_ref = await repo.create_admin(
+            self.conn, tg_user_id=667, display_tag="WithRef", role="admin"
+        )
+        await repo.insert_message(
+            self.conn,
+            ticket_id=support_ticket["id"],
+            sender_type="admin",
+            sender_admin_id=with_ref["id"],
+            sender_tag_snapshot="WithRef",
+            tg_chat_id=111,
+            tg_message_id=4242,
+            kind="text",
+            text="hi",
+        )
+        self.assertGreater(await repo.count_admin_references(self.conn, with_ref["id"]), 0)
+
+    async def test_last_panel_owner_protection(self) -> None:
+        sole = await repo.create_admin(
+            self.conn, tg_user_id=999, display_tag="SoleOwner", role="owner"
+        )
+        self.assertTrue(await _blocked_by_owner_protection(self.conn, sole, deactivate=True))
+        self.assertTrue(await _blocked_by_owner_protection(self.conn, sole, new_role="admin"))
+        self.assertTrue(await _blocked_by_owner_protection(self.conn, sole, new_role="co_owner"))
+
+        await repo.create_admin(self.conn, tg_user_id=888, display_tag="SecondOwner", role="owner")
+        self.assertFalse(await _blocked_by_owner_protection(self.conn, sole, deactivate=True))
+        self.assertFalse(await _blocked_by_owner_protection(self.conn, sole, new_role="co_owner"))
 
     async def test_display_tag_uniqueness_case_insensitive(self) -> None:
         created = await repo.create_admin(

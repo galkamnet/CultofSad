@@ -6,6 +6,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from aiogram import F, Router
@@ -19,8 +20,10 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import repositories as repo
 from config import settings
 from database import get_conn
+from middleware import IsAdminCommandAllowed
 from models import format_display_tag, is_valid_display_tag
-from states import OwnerPanel
+from states import OwnerPanel, OwnerStatsMenu
+from utils import _field
 
 logger = logging.getLogger(__name__)
 
@@ -47,18 +50,6 @@ class IsOwnerFilter(BaseFilter):
 
 def _is_valid_tag(tag: str) -> bool:
     return is_valid_display_tag(tag)
-
-
-def _field(item: Any, name: str, default: Any = None) -> Any:
-    """Достаёт поле из dict/sqlite3.Row/объекта."""
-    if item is None:
-        return default
-    if isinstance(item, Mapping):
-        return item.get(name, default)
-    try:
-        return item[name]
-    except (KeyError, IndexError, TypeError):
-        return getattr(item, name, default)
 
 
 def _parse_tg_id(value: str) -> int | None:
@@ -172,9 +163,12 @@ def _button(text: str, callback_data: str) -> InlineKeyboardButton:
 def _main_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(_button("👥 Администрация", "owner:admins"))
-    builder.row(_button("🏷 Управление тегами", "owner:tags"))
+    builder.row(_button("🎭 Роли и права", "owner:roles"))
+    builder.row(_button("🏷 Теги", "owner:tags"))
     builder.row(_button("📂 Категории", "owner:cats"))
-    builder.row(_button("🔒 Безопасность", "owner:security"))
+    builder.row(_button("🔐 Доступы к категориям", "owner:access"))
+    builder.row(_button("🛡 Модерация", "owner:moderation"))
+    builder.row(_button("🛡 Безопасность", "owner:security"))
     builder.row(_button("🔄 Обновить", "owner:menu"))
     return builder.as_markup()
 
@@ -194,11 +188,11 @@ def _admins_keyboard(rows: Any) -> InlineKeyboardMarkup:
             label += " • выкл."
         builder.row(_button(label, f"owner:admin:{admin_id}"))
     builder.row(_button("➕ Добавить администратора", "owner:add_admin"))
-    builder.row(_button("⬅️ В главное меню", "owner:menu"))
+    builder.row(_button("⬅️ В Администрацию", "owner:admins"))
     return builder.as_markup()
 
 
-def _admin_detail_keyboard(admin: Any) -> InlineKeyboardMarkup:
+def _admin_detail_keyboard(admin: Any, *, can_delete: bool = False) -> InlineKeyboardMarkup:
     admin_id = _field(admin, "id")
     active = bool(_field(admin, "is_active", 1))
     builder = InlineKeyboardBuilder()
@@ -211,7 +205,9 @@ def _admin_detail_keyboard(admin: Any) -> InlineKeyboardMarkup:
             f"owner:toggle_active:{admin_id}",
         )
     )
-    builder.row(_button("⬅️ К списку", "owner:admins"))
+    if can_delete:
+        builder.row(_button("🗑 Удалить", f"owner:delete_admin:{admin_id}"))
+    builder.row(_button("⬅️ К списку", "owner:admin_list"))
     return builder.as_markup()
 
 
@@ -281,29 +277,57 @@ def _category_keyboard(category: Any) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def _admin_detail_text(admin: Any, category_names: Any) -> str:
+def _format_datetime(value: Any) -> str:
+    if not value:
+        return "Нет данных"
+    try:
+        parsed = datetime.fromisoformat(str(value).replace(" ", "T"))
+    except ValueError:
+        return str(value)
+    return parsed.strftime("%d.%m.%Y %H:%M")
+
+
+def format_admin_card(admin: Any, category_names: Any = None) -> str:
+    """Единый формат карточки администратора в панели владельца."""
     names = [name for name in (category_names or []) if name]
-    return (
-        f"👤 Администратор {format_display_tag(_field(admin, 'display_tag'))}\n"
-        f"ID: {_field(admin, 'tg_user_id')}\n"
-        f"Роль: {_field(admin, 'role')}\n"
-        f"Статус: {'активен' if _field(admin, 'is_active', 1) else 'деактивирован'}\n"
-        f"На отдыхе: {'да' if _field(admin, 'is_on_vacation') else 'нет'}\n"
-        f"Категории: {', '.join(names) if names else '—'}\n"
-        f"Создан: {_field(admin, 'created_at') or '—'}"
+    active = bool(_field(admin, "is_active", 1))
+    inactive_count = int(_field(admin, "inactive_count", 0) or 0)
+    lines = [f"◼ {format_display_tag(_field(admin, 'display_tag'))}"]
+    username = _field(admin, "telegram_username")
+    if username:
+        lines.append(f"@{str(username).lstrip('@')}")
+    lines.append(f"🟧 Роль: {_field(admin, 'role')}")
+    lines.append(f"{'✅' if active else '❌'} Статус: {'Активен' if active else 'Деактивирован'}")
+    lines.append(f"🟨 Добавлен: {_format_datetime(_field(admin, 'created_at'))}")
+    lines.append(
+        f"◼ Неактивность: {inactive_count} периодов"
+        if inactive_count
+        else "◼ Неактивность: Нет данных"
     )
+    lines.append(f"ID: {_field(admin, 'tg_user_id')}")
+    lines.append(f"На отдыхе: {'да' if _field(admin, 'is_on_vacation') else 'нет'}")
+    lines.append(f"Категории: {', '.join(names) if names else '—'}")
+    return "\n".join(lines)
 
 
-def _category_detail_text(category: Any) -> str:
-    return (
-        f"📂 {_field(category, 'name')}\n"
-        f"Slug: {_field(category, 'slug')}\n"
-        f"Статус: {'активна' if _field(category, 'is_active', 1) else 'выключена'}\n"
-        f"Системная: {'да' if _field(category, 'is_system_reserved') else 'нет'}"
-    )
+def _admin_detail_text(admin: Any, category_names: Any = None) -> str:
+    return format_admin_card(admin, category_names)
 
 
-@router.message(Command("add_admin"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
+def _category_detail_text(category: Any, assigned_tags: Any = None) -> str:
+    lines = [
+        f"📂 {_field(category, 'name')}",
+        f"Slug: {_field(category, 'slug')}",
+        f"Статус: {'активна' if _field(category, 'is_active', 1) else 'выключена'}",
+        f"Системная: {'да' if _field(category, 'is_system_reserved') else 'нет'}",
+    ]
+    if assigned_tags is not None:
+        tags = [format_display_tag(tag) for tag in assigned_tags if str(tag).strip()]
+        lines.append(f"Администраторы: {', '.join(tags) if tags else '—'}")
+    return "\n".join(lines)
+
+
+@router.message(Command("add_admin"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
 async def cmd_add_admin(message: Message) -> None:
     """/add_admin <tg_id> <tag> — добавляет администратора (по умолчанию в universal)."""
     parts = (message.text or "").split()
@@ -343,7 +367,7 @@ async def cmd_add_admin(message: Message) -> None:
     await message.answer(f"✅ Админ {format_display_tag(tag)} (ID: {tg_user_id}) добавлен.")
 
 
-@router.message(Command("set_cats"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
+@router.message(Command("set_cats"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
 async def cmd_set_cats(message: Message) -> None:
     """/set_cats <tg_id> <slug1>,<slug2> — заменяет категории админа."""
     parts = (message.text or "").split(maxsplit=2)
@@ -385,7 +409,7 @@ async def cmd_set_cats(message: Message) -> None:
     await message.answer(f"✅ Категории обновлены для {format_display_tag(_field(admin, 'display_tag'))}.")
 
 
-@router.message(Command("list_admins"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
+@router.message(Command("list_admins"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
 async def cmd_list_admins(message: Message) -> None:
     """/list_admins — список админов с категориями."""
     conn = get_conn()
@@ -397,7 +421,7 @@ async def cmd_list_admins(message: Message) -> None:
     await message.answer(_format_admin_list(rows, all_names))
 
 
-@router.message(Command("del_admin"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
+@router.message(Command("del_admin"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
 async def cmd_del_admin(message: Message) -> None:
     """/del_admin <tg_id> — удаляет админа (владельцев из OWNER_IDS удалить нельзя)."""
     parts = (message.text or "").split()
@@ -427,19 +451,11 @@ async def cmd_del_admin(message: Message) -> None:
     await message.answer("🗑 Админ деактивирован.")
 
 
-@router.message(Command("panel", "owner"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
-async def cmd_panel(message: Message) -> None:
+@router.message(Command("panel", "owner"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
+async def cmd_panel(message: Message, state: FSMContext) -> None:
     """/panel — главное меню inline-панели владельца."""
-    await message.answer("Панель владельца\nВыберите раздел:", reply_markup=_main_keyboard())
-
-
-@router.message(
-    Command("add_admin", "set_cats", "list_admins", "del_admin", "panel", "owner"),
-    F.chat.type == ChatType.PRIVATE,
-)
-async def owner_access_denied(message: Message) -> None:
-    """Ответ для не-владельцев, пытающихся открыть команды панели."""
-    await message.answer("⛔ Access Denied")
+    await state.clear()
+    await message.answer("◼ Панель владельца\nВыберите раздел:", reply_markup=_main_keyboard())
 
 
 async def _edit_callback(
@@ -467,7 +483,7 @@ async def _edit_callback(
 
 
 async def _render_main(callback: CallbackQuery) -> None:
-    await _edit_callback(callback, "Панель владельца\nВыберите раздел:", _main_keyboard())
+    await _edit_callback(callback, "◼ Панель владельца\nВыберите раздел:", _main_keyboard())
 
 
 async def _render_admins(callback: CallbackQuery, conn: Any) -> None:
@@ -496,20 +512,21 @@ async def _admin_category_names(conn: Any, admin_id: int) -> list[str]:
 async def _render_admin_detail(callback: CallbackQuery, conn: Any, admin_id: int) -> None:
     admin = await repo.get_admin_by_id(conn, admin_id)
     if admin is None:
-        await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admins"))
+        await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admin_list"))
         return
     names = await _admin_category_names(conn, admin_id)
+    references = await repo.count_admin_references(conn, admin_id)
     await _edit_callback(
         callback,
         _admin_detail_text(admin, names),
-        _admin_detail_keyboard(admin),
+        _admin_detail_keyboard(admin, can_delete=references == 0),
     )
 
 
 async def _render_admin_categories(callback: CallbackQuery, conn: Any, admin_id: int) -> None:
     admin = await repo.get_admin_by_id(conn, admin_id)
     if admin is None:
-        await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admins"))
+        await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admin_list"))
         return
     selected = await repo.get_admin_category_ids(conn, admin_id)
     categories = await repo.list_categories(conn)
@@ -538,9 +555,11 @@ async def _render_category_detail(callback: CallbackQuery, conn: Any, category_i
     if category is None:
         await _edit_callback(callback, "Категория не найдена.", _back_keyboard("owner:cats"))
         return
+    assigned = await repo.get_admins_by_category(conn, category_id)
+    assigned_tags = [_field(admin, "display_tag") for admin in assigned]
     await _edit_callback(
         callback,
-        _category_detail_text(category),
+        _category_detail_text(category, assigned_tags),
         _category_keyboard(category),
     )
 
@@ -558,6 +577,169 @@ async def _render_security(callback: CallbackQuery, conn: Any) -> None:
         "Опасные действия требуют подтверждения и проверяются при каждом callback."
     )
     await _edit_callback(callback, text, _back_keyboard("owner:menu"))
+
+
+async def _render_moderation(callback: CallbackQuery, conn: Any) -> None:
+    """Раздел «🛡 Модерация»: активные варны, муты и баны со снятием кнопками."""
+    from moderation_handlers import format_moderation_datetime
+
+    warnings = await repo.list_all_active_warnings(conn)
+    mutes = await repo.list_all_active_mutes(conn)
+    banned = await repo.list_banned_users(conn)
+    lines = ["🛡 Модерация", ""]
+    builder = InlineKeyboardBuilder()
+
+    lines.append(f"⚠️ Предупреждения ({len(warnings)}):")
+    if warnings:
+        for warning in warnings[:15]:
+            lines.append(
+                f"• {format_display_tag(_field(warning, 'target_tag'))}: "
+                f"{_field(warning, 'reason') or '—'} "
+                f"(до {format_moderation_datetime(_field(warning, 'expires_at'))}, "
+                f"выдал {format_display_tag(_field(warning, 'issuer_tag'))})"
+            )
+            builder.row(
+                _button(
+                    f"Снять варн №{_field(warning, 'id')} {format_display_tag(_field(warning, 'target_tag'))}",
+                    f"owner:mod_unwarn:{_field(warning, 'id')}",
+                )
+            )
+    else:
+        lines.append("• нет активных")
+    lines.append("")
+
+    lines.append(f"🔇 Муты ({len(mutes)}):")
+    if mutes:
+        for mute in mutes[:15]:
+            lines.append(
+                f"• {format_display_tag(_field(mute, 'target_tag'))}: "
+                f"{_field(mute, 'reason') or '—'} "
+                f"(до {format_moderation_datetime(_field(mute, 'ends_at'))})"
+            )
+            builder.row(
+                _button(
+                    f"Снять мут {format_display_tag(_field(mute, 'target_tag'))}",
+                    f"owner:mod_unmute:{_field(mute, 'admin_id')}",
+                )
+            )
+    else:
+        lines.append("• нет активных")
+    lines.append("")
+
+    lines.append(f"🚫 Баны пользователей ({len(banned)}):")
+    if banned:
+        for user in banned[:15]:
+            lines.append(
+                f"• tg_id {_field(user, 'tg_user_id')}: "
+                f"{_field(user, 'ban_reason') or '—'} "
+                f"(до {format_moderation_datetime(_field(user, 'ban_expires_at'))})"
+            )
+            builder.row(
+                _button(
+                    f"Разбанить {_field(user, 'tg_user_id')}",
+                    f"owner:mod_unban:{_field(user, 'tg_user_id')}",
+                )
+            )
+    else:
+        lines.append("• нет активных")
+
+    builder.row(_button("⬅️ В главное меню", "owner:menu"))
+    await _edit_callback(callback, "\n".join(lines), builder.as_markup())
+
+
+STATS_PERIOD_LABELS = {
+    "day": "День",
+    "week": "Неделя",
+    "month": "Месяц",
+    "all_time": "Весь период",
+}
+
+
+async def _render_administration(callback: CallbackQuery) -> None:
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("📋 Список администраторов", "owner:admin_list"))
+    builder.row(_button("📊 Статистика администрации", "owner:stats"))
+    builder.row(_button("⬅️ В главное меню", "owner:menu"))
+    await _edit_callback(callback, "◼ 👥 Администрация\nВыберите действие:", builder.as_markup())
+
+
+async def _render_stats_menu(callback: CallbackQuery, conn: Any, period: str = "all_time") -> None:
+    if period not in STATS_PERIOD_LABELS:
+        period = "all_time"
+    summary = await repo.get_all_admins_summary(conn, period)
+    total_actions = sum(int(item["actions_count"]) for item in summary)
+    total_messages = sum(int(item["messages_count"]) for item in summary)
+    total_taken = sum(int(item["tickets_taken"]) for item in summary)
+    lines = [
+        "◼ 📊 Статистика администрации",
+        f"Период: {STATS_PERIOD_LABELS[period]}",
+        f"🟨 Действий всего: {total_actions}",
+        f"🟧 Сообщений всего: {total_messages}",
+        f"Тикетов взято всего: {total_taken}",
+        "",
+    ]
+    if summary:
+        for item in summary:
+            lines.append(
+                f"• {format_display_tag(item['display_tag'])}: действий {item['actions_count']}, "
+                f"сообщений {item['messages_count']}, тикетов {item['tickets_taken']}"
+            )
+    else:
+        lines.append("Активных администраторов пока нет.")
+
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        *[
+            _button(
+                f"✓ {label}" if value == period else label,
+                f"owner:stats_period:{value}",
+            )
+            for value, label in STATS_PERIOD_LABELS.items()
+        ]
+    )
+    for item in summary:
+        builder.row(
+            _button(
+                f"{format_display_tag(item['display_tag'])} • действий {item['actions_count']}",
+                f"owner:stats_admin:{item['admin_id']}:{period}",
+            )
+        )
+    builder.row(_button("⬅️ В Администрацию", "owner:admins"))
+    await _edit_callback(callback, "\n".join(lines), builder.as_markup())
+
+
+async def _render_admin_stats(
+    callback: CallbackQuery, conn: Any, admin_id: int, period: str = "all_time"
+) -> None:
+    if period not in STATS_PERIOD_LABELS:
+        period = "all_time"
+    admin = await repo.get_admin_by_id(conn, admin_id)
+    if admin is None:
+        await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admin_list"))
+        return
+    stats = await repo.get_admin_stats(conn, admin_id, period)
+    chart = await repo.get_chart_data(conn, admin_id, "actions_count", period)
+    text = (
+        f"◼ Статистика {format_display_tag(_field(admin, 'display_tag'))}\n"
+        f"Период: {STATS_PERIOD_LABELS[period]}\n"
+        f"🟧 Сообщений: {stats['messages_count']}\n"
+        f"🟨 Действий: {stats['actions_count']}\n"
+        f"Тикетов взято: {stats['tickets_taken']}\n"
+        f"Точек графика: {len(chart['labels'])}"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        *[
+            _button(
+                f"✓ {label}" if value == period else label,
+                f"owner:stats_admin:{admin_id}:{value}",
+            )
+            for value, label in STATS_PERIOD_LABELS.items()
+        ]
+    )
+    builder.row(_button("📊 Статистика администрации", f"owner:stats_period:{period}"))
+    builder.row(_button("⬅️ К администратору", f"owner:admin:{admin_id}"))
+    await _edit_callback(callback, text, builder.as_markup())
 
 
 async def _bind_default_categories(conn: Any, admin: Any, role: str) -> None:
@@ -615,7 +797,7 @@ def _part_int(parts: list[str], index: int) -> int | None:
         return None
 
 
-@router.callback_query(F.data.startswith("owner:"))
+@router.callback_query(F.data.startswith("owner:"), IsOwnerFilter())
 async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
     """Единая точка inline-панели: права проверяются на каждый callback."""
     if callback.from_user is None or callback.data is None:
@@ -637,11 +819,15 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
 
     parts = callback.data.split(":")
     action = parts[1] if len(parts) > 1 else ""
+    if action not in {"add_role", "confirm"}:
+        await state.clear()
     try:
         if action == "menu":
             await state.clear()
             await _render_main(callback)
         elif action == "admins":
+            await _render_administration(callback)
+        elif action == "admin_list":
             await _render_admins(callback, conn)
         elif action == "add_admin":
             await state.set_data({})
@@ -649,7 +835,7 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
             await _edit_callback(
                 callback,
                 "Введите Telegram ID нового администратора:",
-                _back_keyboard("owner:admins"),
+                _back_keyboard("owner:admin_list"),
             )
         elif action == "add_role":
             role = parts[2] if len(parts) > 2 else ""
@@ -667,11 +853,61 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 return
             ok, message_text, _admin = await _create_pending_admin(conn, state, role)
             if not ok:
-                await _edit_callback(callback, message_text, _back_keyboard("owner:admins"))
+                await _edit_callback(callback, message_text, _back_keyboard("owner:admin_list"))
                 return
             await state.clear()
             await _render_admins(callback, conn)
             await _answer_callback(callback, message_text)
+        elif action == "roles":
+            rows = await repo.list_admins_with_categories(conn)
+            counts = {"owner": 0, "co_owner": 0, "admin": 0}
+            for row in rows:
+                role = str(_field(row, "role"))
+                if role in counts and _field(row, "is_active", 1):
+                    counts[role] += 1
+            text = (
+                "🎭 Роли и права\n\n"
+                f"owner: {counts['owner']}\n"
+                f"co_owner: {counts['co_owner']}\n"
+                f"admin: {counts['admin']}\n\n"
+                "Панель владельца доступна только активным owner и co_owner. "
+                "Обычный администратор панель открыть не может."
+            )
+            builder = InlineKeyboardBuilder()
+            builder.row(_button("👥 Администрация", "owner:admins"))
+            builder.row(_button("⬅️ В главное меню", "owner:menu"))
+            await _edit_callback(callback, text, builder.as_markup())
+        elif action == "access":
+            rows = await repo.list_admins_with_categories(conn)
+            if not rows:
+                await _edit_callback(callback, "Администраторов пока нет.", _back_keyboard("owner:menu"))
+                return
+            builder = InlineKeyboardBuilder()
+            for row in rows:
+                label = f"{format_display_tag(_field(row, 'display_tag'))} • {_field(row, 'role')}"
+                if not _field(row, "is_active", 1):
+                    label += " • выкл."
+                builder.row(_button(label, f"owner:admin_cats:{_field(row, 'id')}"))
+            builder.row(_button("⬅️ В главное меню", "owner:menu"))
+            await _edit_callback(
+                callback,
+                "Доступы к категориям:\nВыберите администратора, чтобы включить или выключить категории.",
+                builder.as_markup(),
+            )
+        elif action == "stats_admin" or action == "stats_admin_period":
+            admin_id = _part_int(parts, 2)
+            period = parts[3] if len(parts) > 3 and parts[3] in STATS_PERIOD_LABELS else "all_time"
+            if admin_id is None:
+                await _answer_callback(callback, "Некорректный ID.", show_alert=True)
+                return
+            await state.set_state(OwnerStatsMenu.menu)
+            await state.update_data(stats_period=period)
+            await _render_admin_stats(callback, conn, admin_id, period)
+        elif action == "stats" or action == "stats_period":
+            period = parts[2] if len(parts) > 2 and parts[2] in STATS_PERIOD_LABELS else "all_time"
+            await state.set_state(OwnerStatsMenu.menu)
+            await state.update_data(stats_period=period)
+            await _render_stats_menu(callback, conn, period)
         elif action == "admin":
             admin_id = _part_int(parts, 2)
             if admin_id is None:
@@ -682,7 +918,7 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
             admin_id = _part_int(parts, 2)
             admin = await repo.get_admin_by_id(conn, admin_id) if admin_id is not None else None
             if admin is None:
-                await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admins"))
+                await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admin_list"))
                 return
             await _edit_callback(
                 callback,
@@ -739,6 +975,33 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 f"Деактивировать администратора {format_display_tag(_field(admin, 'display_tag'))}?",
                 _confirm_keyboard(
                     f"owner:confirm:deactivate_admin:{admin_id}",
+                    f"owner:admin:{admin_id}",
+                ),
+            )
+        elif action == "delete_admin":
+            admin_id = _part_int(parts, 2)
+            admin = await repo.get_admin_by_id(conn, admin_id) if admin_id is not None else None
+            if admin is None:
+                await _answer_callback(callback, "Администратор не найден.", show_alert=True)
+                return
+            if await _blocked_by_owner_protection(conn, admin, deactivate=True):
+                await _answer_callback(callback, "Нельзя удалить последнего владельца панели.", show_alert=True)
+                await _render_admin_detail(callback, conn, admin_id)
+                return
+            references = await repo.count_admin_references(conn, admin_id)
+            if references > 0:
+                await _answer_callback(
+                    callback,
+                    "Нельзя физически удалить: есть история тикетов/сообщений. Используйте деактивацию.",
+                    show_alert=True,
+                )
+                await _render_admin_detail(callback, conn, admin_id)
+                return
+            await _edit_callback(
+                callback,
+                f"Физически удалить администратора {format_display_tag(_field(admin, 'display_tag'))}? Истории у него нет.",
+                _confirm_keyboard(
+                    f"owner:confirm:delete_admin:{admin_id}",
                     f"owner:admin:{admin_id}",
                 ),
             )
@@ -834,6 +1097,54 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
                     f"owner:cat:{category_id}",
                 ),
             )
+        elif action == "moderation":
+            await _render_moderation(callback, conn)
+        elif action == "mod_unwarn":
+            warning_id = _part_int(parts, 2)
+            if warning_id is None or not await repo.clear_admin_warning(conn, warning_id):
+                await _answer_callback(callback, "Предупреждение не найдено.", show_alert=True)
+                return
+            await repo.log_moderation_action(
+                conn,
+                actor_admin_id=int(_field(panel_admin, "id")),
+                action="unwarn",
+                target_type="admin",
+                reason=f"warning_id={warning_id}",
+            )
+            await _render_moderation(callback, conn)
+            await _answer_callback(callback, "Предупреждение снято.")
+        elif action == "mod_unmute":
+            admin_id = _part_int(parts, 2)
+            if admin_id is None:
+                await _answer_callback(callback, "Некорректный ID.", show_alert=True)
+                return
+            await repo.end_admin_mutes(conn, admin_id)
+            await repo.log_moderation_action(
+                conn,
+                actor_admin_id=int(_field(panel_admin, "id")),
+                action="unmute",
+                target_type="admin",
+                target_admin_id=admin_id,
+                reason="panel",
+            )
+            await _render_moderation(callback, conn)
+            await _answer_callback(callback, "Мут снят.")
+        elif action == "mod_unban":
+            tg_user_id = _part_int(parts, 2)
+            if tg_user_id is None:
+                await _answer_callback(callback, "Некорректный ID.", show_alert=True)
+                return
+            await repo.clear_user_ban(conn, tg_user_id)
+            await repo.log_moderation_action(
+                conn,
+                actor_admin_id=int(_field(panel_admin, "id")),
+                action="unban_user",
+                target_type="user",
+                target_tg_user_id=tg_user_id,
+                reason="panel",
+            )
+            await _render_moderation(callback, conn)
+            await _answer_callback(callback, "Бан снят.")
         elif action == "security":
             await _render_security(callback, conn)
         elif action == "cancel":
@@ -847,6 +1158,24 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
                     await state.clear()
                 await _render_admins(callback, conn)
                 await _answer_callback(callback, message_text)
+            elif kind == "delete_admin":
+                admin_id = _part_int(parts, 3)
+                admin = await repo.get_admin_by_id(conn, admin_id) if admin_id is not None else None
+                if admin is None:
+                    await _answer_callback(callback, "Администратор не найден.", show_alert=True)
+                    return
+                if await _blocked_by_owner_protection(conn, admin, deactivate=True):
+                    await _answer_callback(callback, "Нельзя удалить последнего владельца панели.", show_alert=True)
+                    await _render_admin_detail(callback, conn, admin_id)
+                    return
+                references = await repo.count_admin_references(conn, admin_id)
+                if references > 0:
+                    await _answer_callback(callback, "Нельзя удалить: появилась история. Используйте деактивацию.", show_alert=True)
+                    await _render_admin_detail(callback, conn, admin_id)
+                    return
+                await repo.delete_admin_by_id(conn, admin_id)
+                await _render_admins(callback, conn)
+                await _answer_callback(callback, "Администратор удалён.")
             elif kind == "deactivate_admin":
                 admin_id = _part_int(parts, 3)
                 admin = await repo.get_admin_by_id(conn, admin_id) if admin_id is not None else None
@@ -967,6 +1296,13 @@ async def owner_new_tag_input(message: Message, state: FSMContext) -> None:
         await conn.rollback()
         await message.answer(f"Тег {format_display_tag(tag)} уже занят.")
         return
+    if message.from_user is not None:
+        actor = await repo.get_admin_by_tg_id(conn, message.from_user.id)
+        if actor is not None:
+            try:
+                await repo.log_admin_activity(conn, _field(actor, "id"), "change_tag")
+            except Exception:
+                logger.warning("Не удалось записать смену тега в лог активности", exc_info=True)
     await state.clear()
     names = await _admin_category_names(conn, admin_id)
     await message.answer(
@@ -1019,6 +1355,7 @@ async def owner_category_slug_input(message: Message, state: FSMContext) -> None
         await conn.rollback()
         await message.answer("Не удалось создать категорию: название или slug уже существуют.")
         return
+    await repo.bind_active_panel_owners_to_category(conn, _field(category, "id"))
     await state.clear()
     categories = await repo.list_categories(conn, include_inactive=True)
     await message.answer(

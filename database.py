@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
     tg_user_id INTEGER UNIQUE NOT NULL,
     is_banned BOOLEAN DEFAULT 0,
     ban_reason TEXT,
+    ban_expires_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -31,6 +32,8 @@ CREATE TABLE IF NOT EXISTS admins (
     role TEXT NOT NULL CHECK (role IN ('owner', 'co_owner', 'admin')),
     is_on_vacation BOOLEAN DEFAULT 0,
     is_active BOOLEAN DEFAULT 1,
+    telegram_username TEXT,
+    inactive_count INTEGER DEFAULT 0,
     added_by_admin_id INTEGER REFERENCES admins(id),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -67,7 +70,8 @@ CREATE TABLE IF NOT EXISTS tickets (
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'waiting_user', 'closed')),
     assigned_admin_id INTEGER REFERENCES admins(id), -- Кто взял в работу
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    closed_at DATETIME
+    closed_at DATETIME,
+    closed_reason TEXT -- 'closed_by_moderation' при закрытии модерацией (статус остаётся 'closed')
 );
 
 -- 6. Сообщения (История переписки)
@@ -140,6 +144,45 @@ CREATE TABLE IF NOT EXISTS callback_idempotency (
     callback_id TEXT PRIMARY KEY,
     processed_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 11. Лог активности администраторов для статистики
+CREATE TABLE IF NOT EXISTS admin_activity_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id),
+    action_type TEXT NOT NULL CHECK (action_type IN ('take_ticket', 'reply', 'close', 'change_tag', 'other')),
+    ticket_id INTEGER REFERENCES tickets(id),
+    message_id INTEGER,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_activity_admin_date ON admin_activity_log(admin_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_activity_type_date ON admin_activity_log(action_type, created_at);
+CREATE INDEX IF NOT EXISTS idx_activity_created_at ON admin_activity_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_admin_id, created_at);
+
+-- 12. Муты администраторов (история; активен: is_active=1 AND ends_at > now)
+CREATE TABLE IF NOT EXISTS admin_mutes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    issued_by_admin_id INTEGER REFERENCES admins(id),
+    reason TEXT,
+    started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    ends_at DATETIME NOT NULL,
+    is_active BOOLEAN DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_mutes_admin_active ON admin_mutes(admin_id, is_active, ends_at);
+
+-- 13. Аудит модерации (warn/mute/ban и снятия)
+CREATE TABLE IF NOT EXISTS moderation_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_admin_id INTEGER REFERENCES admins(id),
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL CHECK (target_type IN ('admin', 'user')),
+    target_admin_id INTEGER REFERENCES admins(id),
+    target_tg_user_id INTEGER,
+    reason TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_modlogs_created ON moderation_logs(created_at);
 """
 
 
@@ -164,6 +207,8 @@ async def init_db(db_path: str | Path | None = None) -> aiosqlite.Connection:
 
     _conn = await aiosqlite.connect(path)
     _conn.row_factory = aiosqlite.Row
+    await _conn.execute("PRAGMA journal_mode = WAL")
+    await _conn.execute("PRAGMA busy_timeout = 5000")
     await _conn.execute("PRAGMA foreign_keys = ON")
     await _conn.commit()
     logger.info("SQLite подключена: %s", path)
@@ -247,6 +292,82 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE categories ADD COLUMN is_active BOOLEAN DEFAULT 1")
     if "sender_tag_snapshot" not in await _table_columns(conn, "messages"):
         await conn.execute("ALTER TABLE messages ADD COLUMN sender_tag_snapshot TEXT")
+    if "telegram_username" not in await _table_columns(conn, "admins"):
+        await conn.execute("ALTER TABLE admins ADD COLUMN telegram_username TEXT")
+    if "inactive_count" not in await _table_columns(conn, "admins"):
+        await conn.execute("ALTER TABLE admins ADD COLUMN inactive_count INTEGER DEFAULT 0")
+    if "created_at" not in await _table_columns(conn, "admins"):
+        await conn.execute("ALTER TABLE admins ADD COLUMN created_at DATETIME")
+    # Модерация: срок бана пользователя, причина закрытия тикета при бане.
+    users_columns = await _table_columns(conn, "users")
+    if users_columns and "ban_expires_at" not in users_columns:
+        await conn.execute("ALTER TABLE users ADD COLUMN ban_expires_at DATETIME")
+    tickets_columns = await _table_columns(conn, "tickets")
+    if tickets_columns and "closed_reason" not in tickets_columns:
+        await conn.execute("ALTER TABLE tickets ADD COLUMN closed_reason TEXT")
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admin_mutes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+            issued_by_admin_id INTEGER REFERENCES admins(id),
+            reason TEXT,
+            started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            ends_at DATETIME NOT NULL,
+            is_active BOOLEAN DEFAULT 1
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mutes_admin_active ON admin_mutes(admin_id, is_active, ends_at)"
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS moderation_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_admin_id INTEGER REFERENCES admins(id),
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL CHECK (target_type IN ('admin', 'user')),
+            target_admin_id INTEGER REFERENCES admins(id),
+            target_tg_user_id INTEGER,
+            reason TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_modlogs_created ON moderation_logs(created_at)"
+    )
+    await conn.commit()
+    await conn.execute(
+        "UPDATE admins SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL"
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admin_activity_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL REFERENCES admins(id),
+            action_type TEXT NOT NULL CHECK (action_type IN ('take_ticket', 'reply', 'close', 'change_tag', 'other')),
+            ticket_id INTEGER REFERENCES tickets(id),
+            message_id INTEGER,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_activity_admin_date ON admin_activity_log(admin_id, created_at)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_activity_type_date ON admin_activity_log(action_type, created_at)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_activity_created_at ON admin_activity_log(created_at)"
+    )
+    message_columns = await _table_columns(conn, "messages")
+    if {"sender_admin_id", "created_at"}.issubset(message_columns):
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_admin_id, created_at)"
+        )
     await conn.commit()
 
     await conn.execute(
@@ -293,8 +414,8 @@ async def seed_default_data(conn: aiosqlite.Connection) -> list[int]:
                 counter += 1
             await conn.execute(
                 """
-                INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation, is_active)
-                VALUES (?, ?, 'owner', 0, 1)
+                INSERT INTO admins (tg_user_id, display_tag, role, is_on_vacation, is_active, created_at)
+                VALUES (?, ?, 'owner', 0, 1, CURRENT_TIMESTAMP)
                 """,
                 (tg_user_id, candidate),
             )

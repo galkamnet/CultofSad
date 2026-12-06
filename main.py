@@ -17,6 +17,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from config import settings
 from database import close_db, create_tables, init_db, seed_default_data
 from handlers import admin_router, user_router
+from admin_handlers import router as admin_panel_router
+from moderation_handlers import router as moderation_router
 from owner_handlers import router as owner_router
 
 logging.basicConfig(
@@ -29,8 +31,10 @@ logger = logging.getLogger(__name__)
 def build_dispatcher() -> Dispatcher:
     """Собирает диспетчер с роутерами бота."""
     dispatcher = Dispatcher(storage=MemoryStorage())
-    dispatcher.include_router(admin_router)
     dispatcher.include_router(owner_router)
+    dispatcher.include_router(admin_panel_router)
+    dispatcher.include_router(moderation_router)
+    dispatcher.include_router(admin_router)
     dispatcher.include_router(user_router)
     return dispatcher
 
