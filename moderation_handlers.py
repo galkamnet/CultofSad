@@ -153,7 +153,7 @@ async def _notify(bot: Any, tg_user_id: int, text: str) -> bool:
         await bot.send_message(chat_id=tg_user_id, text=text)
         return True
     except Exception:
-        logger.warning("Не удалось уведомить пользователя %s о санкции", tg_user_id, exc_info=True)
+        logger.warning("Не удалось уведомить пользователя о санкции", exc_info=True)
         return False
 
 

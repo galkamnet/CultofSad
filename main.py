@@ -20,6 +20,9 @@ from handlers import admin_router, user_router
 from admin_handlers import router as admin_panel_router
 from moderation_handlers import router as moderation_router
 from owner_handlers import router as owner_router
+from rp_handlers import router as rp_router
+from summons import summons_worker
+from summons_handlers import router as summons_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,7 +35,9 @@ def build_dispatcher() -> Dispatcher:
     """Собирает диспетчер с роутерами бота."""
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(owner_router)
+    dispatcher.include_router(summons_router)
     dispatcher.include_router(admin_panel_router)
+    dispatcher.include_router(rp_router)
     dispatcher.include_router(moderation_router)
     dispatcher.include_router(admin_router)
     dispatcher.include_router(user_router)
@@ -58,6 +63,7 @@ async def run_bot() -> None:
         await seed_default_data(conn)
         bot = Bot(settings.bot_token)
         dispatcher = build_dispatcher()
+        worker_task = asyncio.create_task(summons_worker(bot))
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             logger.info("Бот запущен, начинаю polling…")
@@ -66,6 +72,8 @@ async def run_bot() -> None:
                 allowed_updates=["message", "callback_query"],
             )
         finally:
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
             await bot.session.close()
     finally:
         await close_db()

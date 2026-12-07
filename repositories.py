@@ -819,6 +819,793 @@ async def get_ticket_messages(conn: aiosqlite.Connection, ticket_id: int) -> lis
     )
 
 
+async def get_rp_action_by_id(conn: aiosqlite.Connection, rp_action_id: int) -> aiosqlite.Row | None:
+    """Возвращает RP-действие по id."""
+    return await _fetchone(conn, "SELECT * FROM rp_actions WHERE id = ?", rp_action_id)
+
+
+async def set_bond_request_message(
+    conn: aiosqlite.Connection, bond_id: int, chat_id: int, message_id: int
+) -> None:
+    """Запоминает сообщение заявки на связь для последующего редактирования."""
+    await _execute(
+        conn,
+        "UPDATE bonds SET request_chat_id = ?, request_message_id = ? WHERE id = ?",
+        chat_id,
+        message_id,
+        bond_id,
+    )
+
+
+async def get_admin_duty_status(conn: aiosqlite.Connection, admin_id: int) -> str:
+    """Статус дежурства; отсутствующая строка трактуется как доступность по флагам админа."""
+    row = await _fetchone(
+        conn, "SELECT status, available_until FROM admin_duty_states WHERE admin_id = ?", admin_id
+    )
+    if row is not None:
+        if row["status"] == "available" and row["available_until"] and row["available_until"] < "":
+            pass
+        # Сравнение с CURRENT_TIMESTAMP делает SQL ниже точнее строкового парсинга здесь.
+        fresh = await _fetchval(
+            conn,
+            """
+            SELECT COUNT(*) FROM admin_duty_states
+            WHERE admin_id = ? AND status = 'available'
+              AND (available_until IS NULL OR available_until >= CURRENT_TIMESTAMP)
+            """,
+            admin_id,
+        )
+        if fresh:
+            return "available"
+        return str(row["status"]) if row["status"] != "available" else "off_duty"
+    admin = await get_admin_by_id(conn, admin_id)
+    if admin is None or not _field_fallback(admin, "is_active", 1) or _field_fallback(admin, "is_on_vacation", 0):
+        return "off_duty"
+    return "available"
+
+
+def _field_fallback(item: Any, name: str, default: Any = None) -> Any:
+    try:
+        return item[name]
+    except Exception:
+        return getattr(item, name, default)
+
+
+async def set_admin_duty_status(
+    conn: aiosqlite.Connection,
+    admin_id: int,
+    status: str,
+    available_until: str | None = None,
+) -> None:
+    """Устанавливает статус дежурства админа (upsert)."""
+    await _execute(
+        conn,
+        """
+        INSERT INTO admin_duty_states (admin_id, status, available_until, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(admin_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            available_until = EXCLUDED.available_until,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        admin_id,
+        status,
+        available_until,
+    )
+
+
+async def get_summons_candidates(
+    conn: aiosqlite.Connection,
+    category_id: int,
+    *,
+    exclude_admin_id: int | None = None,
+    limit: int = 25,
+) -> list[Any]:
+    """Активные доступные админы категории или universal, без инициатора."""
+    exclude_id = exclude_admin_id if exclude_admin_id is not None else -1
+    return await _fetchall(
+        conn,
+        """
+        SELECT a.*
+        FROM admins AS a
+        LEFT JOIN admin_duty_states AS d ON d.admin_id = a.id
+        WHERE COALESCE(a.is_active, 1) != 0
+          AND COALESCE(a.is_on_vacation, 0) = 0
+          AND COALESCE(d.status, 'available') = 'available'
+          AND (d.available_until IS NULL OR d.available_until >= CURRENT_TIMESTAMP)
+          AND a.id != ?
+          AND EXISTS (
+              SELECT 1
+              FROM admin_categories AS ac
+              JOIN categories AS c ON c.id = ac.category_id
+              WHERE ac.admin_id = a.id AND (ac.category_id = ? OR c.slug = 'universal')
+          )
+        ORDER BY a.id ASC
+        LIMIT ?
+        """,
+        exclude_id,
+        category_id,
+        limit,
+    )
+
+
+async def get_active_summons_for_ticket(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> aiosqlite.Row | None:
+    """Активный (pending) созыв тикета, если есть."""
+    return await _fetchone(
+        conn,
+        """
+        SELECT * FROM summons
+        WHERE ticket_id = ? AND status = 'pending'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        ticket_id,
+    )
+
+
+async def get_latest_summons_for_ticket(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> aiosqlite.Row | None:
+    """Самый свежий созыв тикета любого статуса (для cooldown)."""
+    return await _fetchone(
+        conn,
+        "SELECT * FROM summons WHERE ticket_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        ticket_id,
+    )
+
+
+async def create_summons(
+    conn: aiosqlite.Connection,
+    *,
+    ticket_id: int,
+    category_id: int | None,
+    initiated_by_admin_id: int,
+    reason: str | None,
+    expires_at: str,
+    priority: str = "high",
+) -> aiosqlite.Row:
+    """Создаёт запись созыва в статусе pending."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO summons (
+            ticket_id, category_id, initiated_by_admin_id, reason, priority, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        RETURNING *
+        """,
+        ticket_id,
+        category_id,
+        initiated_by_admin_id,
+        reason,
+        priority,
+        expires_at,
+    )
+
+
+async def get_summons_by_id(conn: aiosqlite.Connection, summons_id: int) -> aiosqlite.Row | None:
+    """Возвращает созыв по id."""
+    return await _fetchone(conn, "SELECT * FROM summons WHERE id = ?", summons_id)
+
+
+async def insert_summons_recipient(
+    conn: aiosqlite.Connection, summons_id: int, admin_id: int, tg_chat_id: int
+) -> aiosqlite.Row:
+    """Создаёт получателя созыва (до отправки помечается failed, затем sent)."""
+    row = await _fetchone(
+        conn,
+        """
+        INSERT INTO summons_recipients (summons_id, admin_id, status, tg_chat_id)
+        VALUES (?, ?, 'failed', ?)
+        ON CONFLICT(summons_id, admin_id) DO NOTHING
+        RETURNING *
+        """,
+        summons_id,
+        admin_id,
+        tg_chat_id,
+    )
+    if row is not None:
+        return row
+    existing = await get_summons_recipient(conn, summons_id, admin_id)
+    if existing is None:
+        raise RuntimeError("Не удалось создать получателя созыва")
+    return existing
+
+
+async def get_summons_recipient(
+    conn: aiosqlite.Connection, summons_id: int, admin_id: int
+) -> aiosqlite.Row | None:
+    """Возвращает получателя созыва по паре summons/admin."""
+    return await _fetchone(
+        conn,
+        "SELECT * FROM summons_recipients WHERE summons_id = ? AND admin_id = ?",
+        summons_id,
+        admin_id,
+    )
+
+
+async def get_summons_recipients(conn: aiosqlite.Connection, summons_id: int) -> list[Any]:
+    """Все получатели созыва в порядке создания."""
+    return await _fetchall(
+        conn,
+        "SELECT * FROM summons_recipients WHERE summons_id = ? ORDER BY id ASC",
+        summons_id,
+    )
+
+
+async def set_recipient_sent(
+    conn: aiosqlite.Connection, recipient_id: int, tg_message_id: int
+) -> None:
+    """Помечает получателя отправленным и запоминает сообщение для редактирования."""
+    await _execute(
+        conn,
+        """
+        UPDATE summons_recipients
+        SET status = 'sent', tg_message_id = ?, notified_at = CURRENT_TIMESTAMP, responded_at = NULL
+        WHERE id = ?
+        """,
+        tg_message_id,
+        recipient_id,
+    )
+
+
+async def set_recipient_failed(conn: aiosqlite.Connection, recipient_id: int) -> None:
+    """Помечает попытку отправки получателю как failed."""
+    await _execute(
+        conn,
+        "UPDATE summons_recipients SET status = 'failed' WHERE id = ?",
+        recipient_id,
+    )
+
+
+async def decline_summons_recipient(
+    conn: aiosqlite.Connection, summons_id: int, admin_id: int
+) -> aiosqlite.Row | None:
+    """Атомарно переводит ответ отправившегося адресата в declined."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE summons_recipients
+        SET status = 'declined', responded_at = CURRENT_TIMESTAMP
+        WHERE summons_id = ? AND admin_id = ? AND status = 'sent'
+        RETURNING *
+        """,
+        summons_id,
+        admin_id,
+    )
+
+
+async def claim_summons(
+    conn: aiosqlite.Connection, summons_id: int, admin_id: int
+) -> dict[str, Any] | None:
+    """Атомарно захватывает созыв, назначает тикет и создаёт duty-сессию.
+
+    Возвращает словарь с id/ticket_id только при первом успешном захвате;
+    уже занятый/закрытый/истёкший созыв возвращает None без побочных эффектов.
+    """
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor = await conn.execute(
+            """
+            UPDATE summons
+            SET status = 'claimed', claimed_by_admin_id = ?, claimed_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'pending'
+            RETURNING id, ticket_id
+            """,
+            (admin_id, summons_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            await conn.rollback()
+            return None
+        data = dict(row)
+        ticket_id = int(data["ticket_id"])
+        cursor = await conn.execute(
+            """
+            UPDATE tickets
+            SET assigned_admin_id = ?, status = 'in_progress'
+            WHERE id = ? AND status <> 'closed'
+              AND (assigned_admin_id IS NULL OR assigned_admin_id = ?)
+            RETURNING id
+            """,
+            (admin_id, ticket_id, admin_id),
+        )
+        if await cursor.fetchone() is None:
+            await conn.rollback()
+            return None
+        await conn.execute(
+            """
+            UPDATE summons_recipients
+            SET status = 'accepted', responded_at = CURRENT_TIMESTAMP
+            WHERE summons_id = ? AND admin_id = ?
+            """,
+            (summons_id, admin_id),
+        )
+        await conn.execute(
+            """
+            INSERT INTO duty_sessions (admin_id, ticket_id, summons_id, started_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            """,
+            (admin_id, ticket_id, summons_id),
+        )
+        await conn.execute(
+            """
+            INSERT INTO admin_duty_states (admin_id, status, updated_at)
+            VALUES (?, 'busy', CURRENT_TIMESTAMP)
+            ON CONFLICT(admin_id) DO UPDATE SET status = 'busy', updated_at = CURRENT_TIMESTAMP
+            """,
+            (admin_id,),
+        )
+        await conn.commit()
+        return data
+    except Exception:
+        await conn.rollback()
+        raise
+
+
+async def cancel_summons(conn: aiosqlite.Connection, summons_id: int) -> aiosqlite.Row | None:
+    """Отменяет pending-созыв."""
+    return await _fetchone(
+        conn,
+        "UPDATE summons SET status = 'cancelled' WHERE id = ? AND status = 'pending' RETURNING *",
+        summons_id,
+    )
+
+
+async def expire_summons(conn: aiosqlite.Connection, summons_id: int) -> dict[str, Any] | None:
+    """Истекает pending-созыв и переводит отправленных получателей в expired."""
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor = await conn.execute(
+            "UPDATE summons SET status = 'expired' WHERE id = ? AND status = 'pending' RETURNING id, ticket_id",
+            (summons_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            await conn.rollback()
+            return None
+        data = dict(row)
+        await conn.execute(
+            "UPDATE summons_recipients SET status = 'expired' WHERE summons_id = ? AND status = 'sent'",
+            (summons_id,),
+        )
+        await conn.commit()
+        return data
+    except Exception:
+        await conn.rollback()
+        raise
+
+
+async def list_pending_summons(conn: aiosqlite.Connection) -> list[Any]:
+    """Все pending-созывы для фонового воркера эскалаций."""
+    return await _fetchall(
+        conn,
+        "SELECT * FROM summons WHERE status = 'pending' ORDER BY created_at ASC, id ASC",
+    )
+
+
+async def mark_escalation_level(
+    conn: aiosqlite.Connection, summons_id: int, level: int
+) -> bool:
+    """Атомарно продвигает уровень эскалации, если он ещё не достигнут."""
+    row = await _fetchone(
+        conn,
+        """
+        UPDATE summons
+        SET escalation_level = ?, escalated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'pending' AND escalation_level < ?
+        RETURNING id
+        """,
+        level,
+        summons_id,
+        level,
+    )
+    return row is not None
+
+
+async def get_active_panel_owners(conn: aiosqlite.Connection) -> list[Any]:
+    """Активные owner/co_owner для эскалации третьего уровня."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT * FROM admins
+        WHERE role IN ('owner', 'co_owner') AND COALESCE(is_active, 1) != 0
+        ORDER BY id ASC
+        """,
+    )
+
+
+async def try_mark_summons_callback(
+    conn: aiosqlite.Connection,
+    callback_id: str,
+    *,
+    ticket_id: int | None = None,
+    action: str | None = None,
+    admin_id: int | None = None,
+) -> bool:
+    """Идемпотентно фиксирует callback созыва с метаданными действия."""
+    row = await _fetchone(
+        conn,
+        """
+        INSERT INTO callback_idempotency (callback_id, ticket_id, action, admin_id)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(callback_id) DO NOTHING
+        RETURNING callback_id
+        """,
+        callback_id,
+        ticket_id,
+        action,
+        admin_id,
+    )
+    return row is not None
+
+
+async def update_user_profile(
+    conn: aiosqlite.Connection,
+    tg_user_id: int,
+    *,
+    username: str | None = None,
+    language: str | None = None,
+) -> aiosqlite.Row:
+    """Создаёт/обновляет профиль пользователя (username без '@', язык если известен)."""
+    normalized_username = _normalize_username(username)
+    normalized_language = str(language).strip() if language else None
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO users (tg_user_id, username, language)
+        VALUES (?, ?, ?)
+        ON CONFLICT(tg_user_id) DO UPDATE SET
+            username = COALESCE(EXCLUDED.username, users.username),
+            language = COALESCE(EXCLUDED.language, users.language)
+        RETURNING *
+        """,
+        tg_user_id,
+        normalized_username,
+        normalized_language,
+    )
+
+
+async def count_recent_rp_actions(
+    conn: aiosqlite.Connection, actor_id: int, seconds: int = 60
+) -> int:
+    """Число инициированных RP-действий админа за окно (для антифлуда)."""
+    value = await _fetchval(
+        conn,
+        f"""
+        SELECT COUNT(*) FROM rp_actions
+        WHERE actor_id = ? AND status IN ('pending', 'done')
+          AND created_at >= datetime('now', '-{int(seconds)} seconds')
+        """,
+        actor_id,
+    )
+    return int(value or 0)
+
+
+async def create_rp_action(
+    conn: aiosqlite.Connection,
+    *,
+    actor_id: int,
+    target_id: int,
+    action: str,
+    chat_id: int,
+    tg_message_id: int | None = None,
+    bond_id: int | None = None,
+    status: str = "done",
+) -> aiosqlite.Row:
+    """Сохраняет RP-действие (done сразу или pending до согласия)."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO rp_actions (actor_id, target_id, action, chat_id, tg_message_id, bond_id, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        RETURNING *
+        """,
+        actor_id,
+        target_id,
+        action,
+        chat_id,
+        tg_message_id,
+        bond_id,
+        status,
+    )
+
+
+async def update_rp_action_status(
+    conn: aiosqlite.Connection,
+    rp_action_id: int,
+    status: str,
+    *,
+    tg_message_id: int | None = None,
+) -> aiosqlite.Row | None:
+    """Обновляет статус RP-действия (consent-pending → done/declined)."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE rp_actions
+        SET status = ?, tg_message_id = COALESCE(?, tg_message_id)
+        WHERE id = ?
+        RETURNING *
+        """,
+        status,
+        tg_message_id,
+        rp_action_id,
+    )
+
+
+async def create_bond(
+    conn: aiosqlite.Connection,
+    user_a: int,
+    user_b: int,
+    *,
+    request_chat_id: int | None = None,
+    request_message_id: int | None = None,
+) -> aiosqlite.Row:
+    """Создаёт pending-связь от инициатора user_a к целевому участнику user_b."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO bonds (user_a, user_b, status, request_chat_id, request_message_id)
+        VALUES (?, ?, 'pending', ?, ?)
+        RETURNING *
+        """,
+        user_a,
+        user_b,
+        request_chat_id,
+        request_message_id,
+    )
+
+
+async def get_bond_by_id(conn: aiosqlite.Connection, bond_id: int) -> aiosqlite.Row | None:
+    """Возвращает связь по id."""
+    return await _fetchone(conn, "SELECT * FROM bonds WHERE id = ?", bond_id)
+
+
+async def get_bond_between(
+    conn: aiosqlite.Connection,
+    admin_a: int,
+    admin_b: int,
+    *,
+    statuses: tuple[str, ...] = ("pending", "active"),
+) -> aiosqlite.Row | None:
+    """Последняя связь пары в заданных статусах, независимо от порядка участников."""
+    placeholders = ", ".join("?" for _ in statuses)
+    return await _fetchone(
+        conn,
+        f"""
+        SELECT * FROM bonds
+        WHERE ((user_a = ? AND user_b = ?) OR (user_a = ? AND user_b = ?))
+          AND status IN ({placeholders})
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        admin_a,
+        admin_b,
+        admin_b,
+        admin_a,
+        *statuses,
+    )
+
+
+async def get_active_bond_between(
+    conn: aiosqlite.Connection, admin_a: int, admin_b: int
+) -> aiosqlite.Row | None:
+    """Активная связь пары, если есть."""
+    return await get_bond_between(conn, admin_a, admin_b, statuses=("active",))
+
+
+async def list_bonds_for_admin(
+    conn: aiosqlite.Connection, admin_id: int, *, status: str | None = None
+) -> list[Any]:
+    """Связи админа (все или в одном статусе), сначала основная и свежие."""
+    if status is None:
+        return await _fetchall(
+            conn,
+            """
+            SELECT * FROM bonds
+            WHERE user_a = ? OR user_b = ?
+            ORDER BY is_main DESC, created_at DESC, id DESC
+            """,
+            admin_id,
+            admin_id,
+        )
+    return await _fetchall(
+        conn,
+        """
+        SELECT * FROM bonds
+        WHERE (user_a = ? OR user_b = ?) AND status = ?
+        ORDER BY is_main DESC, created_at DESC, id DESC
+        """,
+        admin_id,
+        admin_id,
+        status,
+    )
+
+
+async def accept_bond(
+    conn: aiosqlite.Connection, bond_id: int, user_b: int
+) -> aiosqlite.Row | None:
+    """Принимает pending-связь целевым участником; дата начала — момент принятия."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE bonds
+        SET status = 'active', created_at = CURRENT_TIMESTAMP, ended_at = NULL
+        WHERE id = ? AND user_b = ? AND status = 'pending'
+        RETURNING *
+        """,
+        bond_id,
+        user_b,
+    )
+
+
+async def decline_bond(
+    conn: aiosqlite.Connection, bond_id: int, user_b: int
+) -> aiosqlite.Row | None:
+    """Отклоняет pending-связь целевым участником."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE bonds
+        SET status = 'ended', ended_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND user_b = ? AND status = 'pending'
+        RETURNING *
+        """,
+        bond_id,
+        user_b,
+    )
+
+
+async def end_bond(conn: aiosqlite.Connection, bond_id: int) -> aiosqlite.Row | None:
+    """Завершает активную связь и снимает признак основной."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE bonds
+        SET status = 'ended', ended_at = CURRENT_TIMESTAMP, is_main = 0
+        WHERE id = ? AND status = 'active'
+        RETURNING *
+        """,
+        bond_id,
+    )
+
+
+async def set_main_bond(
+    conn: aiosqlite.Connection, bond_id: int, admin_id: int
+) -> dict[str, Any] | None:
+    """Делает активную связь основной для админа (остальные активные сбрасывает)."""
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        await conn.execute(
+            "UPDATE bonds SET is_main = 0 WHERE (user_a = ? OR user_b = ?) AND status = 'active'",
+            (admin_id, admin_id),
+        )
+        cursor = await conn.execute(
+            """
+            UPDATE bonds SET is_main = 1
+            WHERE id = ? AND status = 'active' AND (user_a = ? OR user_b = ?)
+            RETURNING id
+            """,
+            (bond_id, admin_id, admin_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            await conn.rollback()
+            return None
+        data = dict(row)
+        await conn.commit()
+        return data
+    except Exception:
+        await conn.rollback()
+        raise
+
+
+async def add_bond_event(
+    conn: aiosqlite.Connection, bond_id: int, actor_id: int, event: str
+) -> int:
+    """Добавляет событие в историю связи."""
+    return await _fetchval(
+        conn,
+        "INSERT INTO bond_events (bond_id, actor_id, event) VALUES (?, ?, ?) RETURNING id",
+        bond_id,
+        actor_id,
+        event,
+    )
+
+
+async def list_bond_events(conn: aiosqlite.Connection, bond_id: int) -> list[Any]:
+    """История событий связи по возрастанию."""
+    return await _fetchall(
+        conn,
+        "SELECT * FROM bond_events WHERE bond_id = ? ORDER BY created_at ASC, id ASC",
+        bond_id,
+    )
+
+
+async def count_recent_bond_requests(
+    conn: aiosqlite.Connection, actor_id: int, seconds: int = 600
+) -> int:
+    """Число заявок на связь от админа за окно (антифлуд)."""
+    value = await _fetchval(
+        conn,
+        f"""
+        SELECT COUNT(*) FROM bond_events
+        WHERE actor_id = ? AND event = 'requested'
+          AND created_at >= datetime('now', '-{int(seconds)} seconds')
+        """,
+        actor_id,
+    )
+    return int(value or 0)
+
+
+async def bond_stats(conn: aiosqlite.Connection) -> dict[str, int]:
+    """Общая статистика связей по статусам."""
+    result = {"total": 0, "pending": 0, "active": 0, "ended": 0}
+    rows = await _fetchall(conn, "SELECT status, COUNT(*) AS n FROM bonds GROUP BY status")
+    for row in rows:
+        result["total"] += int(row["n"] or 0)
+        result[str(row["status"])] = int(row["n"] or 0)
+    return result
+
+
+async def top_bonds(conn: aiosqlite.Connection, limit: int = 10) -> list[Any]:
+    """Активные связи с тегами участников, сначала самые длительные."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT
+            b.id,
+            b.user_a,
+            b.user_b,
+            b.created_at,
+            CAST(julianday('now') - julianday(b.created_at) AS INTEGER) AS days,
+            a1.display_tag AS tag_a,
+            a2.display_tag AS tag_b
+        FROM bonds AS b
+        JOIN admins AS a1 ON a1.id = b.user_a
+        JOIN admins AS a2 ON a2.id = b.user_b
+        WHERE b.status = 'active'
+        ORDER BY b.created_at ASC, b.id ASC
+        LIMIT ?
+        """,
+        limit,
+    )
+
+
+async def random_active_bond(conn: aiosqlite.Connection) -> Any | None:
+    """Случайная активная связь с тегами участников."""
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT
+            b.id,
+            b.user_a,
+            b.user_b,
+            b.created_at,
+            CAST(julianday('now') - julianday(b.created_at) AS INTEGER) AS days,
+            a1.display_tag AS tag_a,
+            a2.display_tag AS tag_b
+        FROM bonds AS b
+        JOIN admins AS a1 ON a1.id = b.user_a
+        JOIN admins AS a2 ON a2.id = b.user_b
+        WHERE b.status = 'active'
+        ORDER BY RANDOM()
+        LIMIT 1
+        """,
+    )
+    return rows[0] if rows else None
+
+
 async def create_ticket(
     conn: aiosqlite.Connection,
     *,

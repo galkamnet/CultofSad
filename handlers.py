@@ -617,7 +617,7 @@ async def admin_group_reply(message: Message, bot: Bot) -> None:
     try:
         sent = await _send_content(bot, user_tg_id, content, prefix=_admin_reply_prefix(tag))
     except TelegramAPIError:
-        logger.warning("Не удалось доставить ответ пользователю %s", user_tg_id, exc_info=True)
+        logger.warning("Не удалось доставить ответ пользователю user_id=%s ticket_id=%s", _field(ticket, "user_id"), ticket_id, exc_info=True)
         await message.reply("Не удалось доставить ответ: пользователь заблокировал бота или недоступен.")
         return
 
@@ -717,8 +717,8 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
             sent = await bot.send_message(chat_id=user_tg_id, text=notification_text)
         except Exception:
             logger.warning(
-                "Не удалось уведомить пользователя %s о назначении тикета %s",
-                user_tg_id,
+                "Не удалось уведомить пользователя user_id=%s о назначении тикета %s",
+                _field(updated, "user_id"),
                 ticket_id,
                 exc_info=True,
             )
@@ -811,7 +811,7 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
             text="Тикет закрыт администратором.",
         )
     except TelegramAPIError:
-        logger.warning("Не удалось уведомить пользователя %s о закрытии тикета %s", user_tg_id, ticket_id)
+        logger.warning("Не удалось уведомить пользователя о закрытии тикета user_id=%s ticket_id=%s", _field(ticket, "user_id"), ticket_id)
 
     await _safe_callback_answer(callback, "Тикет закрыт.")
     await _edit_callback_markup(callback, None)

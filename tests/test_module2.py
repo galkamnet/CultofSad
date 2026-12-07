@@ -125,10 +125,11 @@ class TestPureHelpers(unittest.TestCase):
         ticket_callbacks = [btn.callback_data for row in ticket_kb.inline_keyboard for btn in row]
         self.assertIn("ticket:take:42", ticket_callbacks)
         self.assertIn("ticket:close:42", ticket_callbacks)
+        self.assertIn("summons:create:42", ticket_callbacks)
 
         taken_kb = ticket_card_keyboard(42, taken=True)
         taken_callbacks = [btn.callback_data for row in taken_kb.inline_keyboard for btn in row]
-        self.assertEqual(taken_callbacks, ["ticket:close:42"])
+        self.assertEqual(taken_callbacks, ["ticket:close:42", "summons:create:42"])
 
     def test_display_tag_rules(self) -> None:
         valid = ["Призрак", "Владелец", "Техподдержка", "Support_01", "admin-2", "A", "a" * 30, "Ёлка", "Tag-1.2_3"]

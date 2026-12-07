@@ -18,6 +18,8 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tg_user_id INTEGER UNIQUE NOT NULL,
+    username TEXT,
+    language TEXT DEFAULT 'ru',
     is_banned BOOLEAN DEFAULT 0,
     ban_reason TEXT,
     ban_expires_at DATETIME,
@@ -159,6 +161,87 @@ CREATE INDEX IF NOT EXISTS idx_activity_type_date ON admin_activity_log(action_t
 CREATE INDEX IF NOT EXISTS idx_activity_created_at ON admin_activity_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_admin_id, created_at);
 
+-- 12. Дежурные состояния и срочные созывы
+CREATE TABLE IF NOT EXISTS admin_duty_states (
+    admin_id INTEGER PRIMARY KEY REFERENCES admins(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'busy', 'off_duty', 'do_not_disturb')),
+    available_until DATETIME,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS summons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    category_id INTEGER REFERENCES categories(id),
+    initiated_by_admin_id INTEGER NOT NULL REFERENCES admins(id),
+    reason TEXT,
+    priority TEXT NOT NULL DEFAULT 'high',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'expired', 'cancelled')),
+    claimed_by_admin_id INTEGER REFERENCES admins(id),
+    claimed_at DATETIME,
+    expires_at DATETIME NOT NULL,
+    escalated_at DATETIME,
+    escalation_level INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS summons_recipients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    summons_id INTEGER NOT NULL REFERENCES summons(id) ON DELETE CASCADE,
+    admin_id INTEGER NOT NULL REFERENCES admins(id),
+    status TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent', 'accepted', 'declined', 'failed', 'expired')),
+    tg_chat_id INTEGER NOT NULL,
+    tg_message_id INTEGER,
+    notified_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    responded_at DATETIME,
+    UNIQUE(summons_id, admin_id)
+);
+CREATE TABLE IF NOT EXISTS duty_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id),
+    ticket_id INTEGER REFERENCES tickets(id),
+    summons_id INTEGER REFERENCES summons(id),
+    started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    ended_at DATETIME,
+    end_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_summons_status_expires ON summons(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_summons_recipients_status ON summons_recipients(summons_id, status);
+CREATE INDEX IF NOT EXISTS idx_admin_duty_states_status ON admin_duty_states(status);
+
+-- 13. RP-действия и отношения между участниками
+CREATE TABLE IF NOT EXISTS rp_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id INTEGER NOT NULL REFERENCES admins(id),
+    target_id INTEGER NOT NULL REFERENCES admins(id),
+    action TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    tg_message_id INTEGER,
+    bond_id INTEGER REFERENCES bonds(id),
+    status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('pending', 'done', 'declined')),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS bonds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_a INTEGER NOT NULL REFERENCES admins(id),
+    user_b INTEGER NOT NULL REFERENCES admins(id),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'ended')),
+    is_main BOOLEAN DEFAULT 0,
+    request_chat_id INTEGER,
+    request_message_id INTEGER,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    ended_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS bond_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bond_id INTEGER NOT NULL REFERENCES bonds(id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL REFERENCES admins(id),
+    event TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_rp_actions_actor_date ON rp_actions(actor_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_rp_actions_target_date ON rp_actions(target_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_bonds_pair_status ON bonds(user_a, user_b, status);
+CREATE INDEX IF NOT EXISTS idx_bond_events_bond_date ON bond_events(bond_id, created_at);
+
 -- 12. Муты администраторов (история; активен: is_active=1 AND ends_at > now)
 CREATE TABLE IF NOT EXISTS admin_mutes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,7 +322,32 @@ async def create_tables(conn: aiosqlite.Connection) -> None:
     logger.info("Схема SQLite проверена/создана")
 
 
+_ALLOWED_PRAGMA_TABLES = {
+    "admins",
+    "admin_activity_log",
+    "admin_duty_states",
+    "admin_mutes",
+    "awards",
+    "bond_events",
+    "bonds",
+    "callback_idempotency",
+    "categories",
+    "admin_categories",
+    "duty_sessions",
+    "group_message_mapping",
+    "messages",
+    "rp_actions",
+    "summons",
+    "summons_recipients",
+    "tickets",
+    "users",
+    "warnings",
+}
+
+
 async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
+    if table not in _ALLOWED_PRAGMA_TABLES:
+        raise ValueError(f"Недопустимое имя таблицы для PRAGMA: {table!r}")
     cursor = await conn.execute(f"PRAGMA table_info({table})")
     rows = await cursor.fetchall()
     return {row[1] for row in rows}
@@ -368,8 +476,132 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_sender_date ON messages(sender_admin_id, created_at)"
         )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admin_duty_states (
+            admin_id INTEGER PRIMARY KEY REFERENCES admins(id) ON DELETE CASCADE,
+            status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'busy', 'off_duty', 'do_not_disturb')),
+            available_until DATETIME,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS summons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            category_id INTEGER REFERENCES categories(id),
+            initiated_by_admin_id INTEGER NOT NULL REFERENCES admins(id),
+            reason TEXT,
+            priority TEXT NOT NULL DEFAULT 'high',
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'expired', 'cancelled')),
+            claimed_by_admin_id INTEGER REFERENCES admins(id),
+            claimed_at DATETIME,
+            expires_at DATETIME NOT NULL,
+            escalated_at DATETIME,
+            escalation_level INTEGER DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS summons_recipients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            summons_id INTEGER NOT NULL REFERENCES summons(id) ON DELETE CASCADE,
+            admin_id INTEGER NOT NULL REFERENCES admins(id),
+            status TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent', 'accepted', 'declined', 'failed', 'expired')),
+            tg_chat_id INTEGER NOT NULL,
+            tg_message_id INTEGER,
+            notified_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            responded_at DATETIME,
+            UNIQUE(summons_id, admin_id)
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS duty_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL REFERENCES admins(id),
+            ticket_id INTEGER REFERENCES tickets(id),
+            summons_id INTEGER REFERENCES summons(id),
+            started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            ended_at DATETIME,
+            end_reason TEXT
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_summons_status_expires ON summons(status, expires_at)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_summons_recipients_status ON summons_recipients(summons_id, status)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_admin_duty_states_status ON admin_duty_states(status)"
+    )
+    callback_columns = await _table_columns(conn, "callback_idempotency")
+    if callback_columns:
+        if "ticket_id" not in callback_columns:
+            await conn.execute("ALTER TABLE callback_idempotency ADD COLUMN ticket_id INTEGER")
+        if "action" not in callback_columns:
+            await conn.execute("ALTER TABLE callback_idempotency ADD COLUMN action TEXT")
+        if "admin_id" not in callback_columns:
+            await conn.execute("ALTER TABLE callback_idempotency ADD COLUMN admin_id INTEGER")
+    user_columns = await _table_columns(conn, "users")
+    if user_columns:
+        if "username" not in user_columns:
+            await conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
+        if "language" not in user_columns:
+            await conn.execute("ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'ru'")
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bonds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_a INTEGER NOT NULL REFERENCES admins(id),
+            user_b INTEGER NOT NULL REFERENCES admins(id),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'ended')),
+            is_main BOOLEAN DEFAULT 0,
+            request_chat_id INTEGER,
+            request_message_id INTEGER,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            ended_at DATETIME
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rp_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_id INTEGER NOT NULL REFERENCES admins(id),
+            target_id INTEGER NOT NULL REFERENCES admins(id),
+            action TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            tg_message_id INTEGER,
+            bond_id INTEGER REFERENCES bonds(id),
+            status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('pending', 'done', 'declined')),
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bond_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bond_id INTEGER NOT NULL REFERENCES bonds(id) ON DELETE CASCADE,
+            actor_id INTEGER NOT NULL REFERENCES admins(id),
+            event TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_rp_actions_actor_date ON rp_actions(actor_id, created_at)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_rp_actions_target_date ON rp_actions(target_id, created_at)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_bonds_pair_status ON bonds(user_a, user_b, status)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_bond_events_bond_date ON bond_events(bond_id, created_at)")
     await conn.commit()
-
     await conn.execute(
         """
         UPDATE messages

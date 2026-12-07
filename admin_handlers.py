@@ -500,7 +500,7 @@ async def admin_panel_callback(callback: CallbackQuery, state: FSMContext, bot: 
                     text="Тикет закрыт администратором.",
                 )
             except Exception:
-                logger.warning("Не удалось уведомить пользователя %s о закрытии тикета %s", user_tg_id, ticket_id, exc_info=True)
+                logger.warning("Не удалось уведомить пользователя о закрытии тикета user_id=%s ticket_id=%s", _field(ticket, "user_id"), ticket_id, exc_info=True)
             await _render_ticket_detail(callback, conn, admin, ticket_id)
             await _answer_callback(callback, "Тикет закрыт.")
         elif action == "stats":
@@ -560,7 +560,7 @@ async def admin_reply_input(message: Message, state: FSMContext, bot: Bot) -> No
     try:
         sent = await bot.send_message(chat_id=user_tg_id, text=f"{prefix}{message.text}")
     except Exception:
-        logger.warning("Не удалось доставить панельный ответ пользователю %s", user_tg_id, exc_info=True)
+        logger.warning("Не удалось доставить панельный ответ пользователю user_id=%s ticket_id=%s", _field(ticket, "user_id"), ticket_id, exc_info=True)
         await message.answer("Не удалось доставить ответ пользователю.")
         return
 

@@ -48,6 +48,18 @@ class Settings(BaseModel):
         value = value.strip()
         if not value or "your_bot_token_here" in value:
             raise ValueError("BOT_TOKEN не задан или остался плейсхолдером из .env.example")
+        if any(ch.isspace() for ch in value):
+            raise ValueError("BOT_TOKEN не должен содержать пробелы")
+        parts = value.split(":")
+        if len(parts) != 2 or not parts[0].isdigit() or len(parts[0]) < 5 or len(parts[1]) < 10:
+            raise ValueError("BOT_TOKEN должен быть в формате Telegram: <bot_id>:<token>")
+        return value
+
+    @field_validator("admin_group_id")
+    @classmethod
+    def _admin_group_id_negative(cls, value: int) -> int:
+        if not isinstance(value, int) or value >= 0:
+            raise ValueError("ADMIN_GROUP_ID должен быть отрицательным ID группы/канала")
         return value
 
     @field_validator("channel_url", "rules_post_url", "support_username")
@@ -71,14 +83,16 @@ class Settings(BaseModel):
     @field_validator("owner_ids", mode="before")
     @classmethod
     def _parse_owner_ids(cls, value: object) -> list[int]:
-        """Разбирает "123456789,987654321" в список целых."""
+        """Разбирает "123456789,987654321" в список целых без дублей."""
         if value is None or value == "":
             return []
         if isinstance(value, (list, tuple, set)):
-            return [int(item) for item in value]
-        if isinstance(value, str):
-            return [int(part) for part in value.replace(" ", "").split(",") if part]
-        return [int(value)]
+            parsed = [int(item) for item in value]
+        elif isinstance(value, str):
+            parsed = [int(part) for part in value.replace(" ", "").split(",") if part]
+        else:
+            parsed = [int(value)]
+        return list(dict.fromkeys(parsed))
 
 
 def load_settings() -> Settings:

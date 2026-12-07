@@ -67,5 +67,6 @@ def ticket_card_keyboard(ticket_id: int, *, taken: bool = False) -> InlineKeyboa
     if not taken:
         builder.button(text="Взять в работу", callback_data=f"ticket:take:{ticket_id}")
     builder.button(text="Закрыть тикет", callback_data=f"ticket:close:{ticket_id}")
-    builder.adjust(1 if taken else 2)
+    builder.button(text="🚨 Созвать дежурных", callback_data=f"summons:create:{ticket_id}")
+    builder.adjust(2)
     return builder.as_markup()
