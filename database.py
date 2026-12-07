@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
     tg_user_id INTEGER UNIQUE NOT NULL,
     username TEXT,
     language TEXT DEFAULT 'ru',
+    is_bot_blocked BOOLEAN DEFAULT 0,
     is_banned BOOLEAN DEFAULT 0,
     ban_reason TEXT,
     ban_expires_at DATETIME,
@@ -206,6 +207,44 @@ CREATE TABLE IF NOT EXISTS duty_sessions (
 CREATE INDEX IF NOT EXISTS idx_summons_status_expires ON summons(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_summons_recipients_status ON summons_recipients(summons_id, status);
 CREATE INDEX IF NOT EXISTS idx_admin_duty_states_status ON admin_duty_states(status);
+
+-- 14. Кампании массовых рассылок
+CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES admins(id),
+    total_targets INTEGER DEFAULT 0,
+    sent_count INTEGER DEFAULT 0,
+    blocked_count INTEGER DEFAULT 0,
+    error_count INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'stopped')),
+    is_silent BOOLEAN DEFAULT 0,
+    message_payload TEXT,
+    stats_image_file_id TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    finished_at DATETIME
+);
+
+-- 15. Persistent-очередь получателей рассылки (claim/mark/recover)
+CREATE TABLE IF NOT EXISTS broadcast_recipients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    broadcast_id INTEGER NOT NULL REFERENCES broadcast_campaigns(id),
+    recipient_tg_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'blocked', 'skipped', 'retry_scheduled')),
+    attempts INTEGER DEFAULT 0,
+    tg_message_id INTEGER,
+    last_error TEXT,
+    retry_after_at DATETIME,
+    started_at DATETIME,
+    sent_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (broadcast_id, recipient_tg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_broadcast_status ON broadcast_recipients(broadcast_id, status);
+CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_due ON broadcast_recipients(status, retry_after_at);
+
+-- Индекс idx_users_not_blocked создаётся в run_migrations ПОСЛЕ ALTER TABLE:
+-- на старой БД колонки ещё нет, и CREATE INDEX в SCHEMA_SQL падает с
+-- "no such column: is_bot_blocked" уже на executescript.
 
 -- 13. RP-действия и отношения между участниками
 CREATE TABLE IF NOT EXISTS rp_actions (
@@ -556,6 +595,55 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
             await conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
         if "language" not in user_columns:
             await conn.execute("ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'ru'")
+        if "is_bot_blocked" not in user_columns:
+            await conn.execute("ALTER TABLE users ADD COLUMN is_bot_blocked BOOLEAN DEFAULT 0")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_not_blocked ON users(is_bot_blocked)"
+        )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL REFERENCES admins(id),
+            total_targets INTEGER DEFAULT 0,
+            sent_count INTEGER DEFAULT 0,
+            blocked_count INTEGER DEFAULT 0,
+            error_count INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'stopped')),
+            is_silent BOOLEAN DEFAULT 0,
+            message_payload TEXT,
+            stats_image_file_id TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            finished_at DATETIME
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS broadcast_recipients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            broadcast_id INTEGER NOT NULL REFERENCES broadcast_campaigns(id),
+            recipient_tg_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'sent', 'failed', 'blocked', 'skipped', 'retry_scheduled')),
+            attempts INTEGER DEFAULT 0,
+            tg_message_id INTEGER,
+            last_error TEXT,
+            retry_after_at DATETIME,
+            started_at DATETIME,
+            sent_at DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (broadcast_id, recipient_tg_id)
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_broadcast_status "
+        "ON broadcast_recipients(broadcast_id, status)"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_due "
+        "ON broadcast_recipients(status, retry_after_at)"
+    )
     await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS bonds (

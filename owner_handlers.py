@@ -167,6 +167,7 @@ def _main_keyboard() -> InlineKeyboardMarkup:
     builder.row(_button("🏷 Теги", "owner:tags"))
     builder.row(_button("📂 Категории", "owner:cats"))
     builder.row(_button("🔐 Доступы к категориям", "owner:access"))
+    builder.row(_button("📢 Рассылки", "broadcast:start"))
     builder.row(_button("🛡 Модерация", "owner:moderation"))
     builder.row(_button("🛡 Безопасность", "owner:security"))
     builder.row(_button("🔄 Обновить", "owner:menu"))

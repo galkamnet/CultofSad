@@ -88,3 +88,43 @@ def generate_chart_png(data: dict[str, Any], *, title: str = "Активност
         return buffer.getvalue()
     finally:
         plt.close(fig)
+
+
+def generate_broadcast_stats_chart(sent: int, blocked: int, errors: int, skipped: int = 0) -> bytes:
+    """Горизонтальный PNG-график доставки рассылки (Deep Ocean)."""
+    labels = ["Доставлено", "Заблокировано", "Ошибки", "Пропущено"]
+    values = [float(sent), float(blocked), float(errors), float(skipped)]
+    colors = ["#9ccc65", "#ef5350", "#fff176", "#90a4ae"]
+
+    fig, ax = plt.subplots(figsize=(8, 4), dpi=DPI)
+    try:
+        fig.patch.set_facecolor(BACKGROUND)
+        ax.set_facecolor(BACKGROUND)
+        bars = ax.barh(labels, values, color=colors, height=0.6)
+        max_value = max(values) if values else 0.0
+        if max_value > 0:
+            ax.set_xlim(right=max_value * 1.15)
+        for bar, value in zip(bars, values):
+            ax.text(
+                value + max_value * 0.02,
+                bar.get_y() + bar.get_height() / 2,
+                str(int(value)),
+                va="center",
+                ha="left",
+                color="white",
+                fontsize=12,
+                weight="bold",
+            )
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["bottom"].set_color(TEXT_COLOR)
+        ax.spines["left"].set_color(TEXT_COLOR)
+        ax.tick_params(colors=TEXT_COLOR, labelsize=11)
+        ax.grid(axis="x", color="#ffffff", alpha=GRID_ALPHA, linestyle="--")
+        ax.set_axisbelow(True)
+        fig.tight_layout()
+        buffer = BytesIO()
+        fig.savefig(buffer, format="png", facecolor=fig.get_facecolor())
+        return buffer.getvalue()
+    finally:
+        plt.close(fig)

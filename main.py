@@ -11,13 +11,14 @@ import asyncio
 import logging
 import sys
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, Router
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import settings
 from database import close_db, create_tables, init_db, seed_default_data
 from handlers import admin_router, user_router
 from admin_handlers import router as admin_panel_router
+from broadcast_handlers import router as broadcast_router
 from moderation_handlers import router as moderation_router
 from owner_handlers import router as owner_router
 from rp_handlers import router as rp_router
@@ -31,16 +32,29 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _detach_router(router: Router) -> None:
+    """Открепляет singleton-роутер от предыдущего Dispatcher (для тестов/пересборки)."""
+    try:
+        object.__setattr__(router, "_parent_router", None)
+    except Exception:
+        pass
+
+
 def build_dispatcher() -> Dispatcher:
     """Собирает диспетчер с роутерами бота."""
     dispatcher = Dispatcher(storage=MemoryStorage())
-    dispatcher.include_router(owner_router)
-    dispatcher.include_router(summons_router)
-    dispatcher.include_router(admin_panel_router)
-    dispatcher.include_router(rp_router)
-    dispatcher.include_router(moderation_router)
-    dispatcher.include_router(admin_router)
-    dispatcher.include_router(user_router)
+    for router in (
+        owner_router,
+        summons_router,
+        admin_panel_router,
+        broadcast_router,
+        rp_router,
+        moderation_router,
+        admin_router,
+        user_router,
+    ):
+        _detach_router(router)
+        dispatcher.include_router(router)
     return dispatcher
 
 

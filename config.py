@@ -16,6 +16,8 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env", override=False)
 
 DEFAULT_CHANNEL_URL = "https://t.me/CU666LTssaDD"
+# Служебный relay-канал CULT OF THE SAD (дефолт, если RELAY_CHANNEL_ID не задан в env).
+DEFAULT_RELAY_CHANNEL_ID = -1005697738595
 DEFAULT_RULES_POST_URL = "https://t.me/CULTOFTHESADER/3"
 DEFAULT_SUPPORT_USERNAME = "@TEH33helL7bot"
 
@@ -40,6 +42,10 @@ class Settings(BaseModel):
     support_username: str = Field(
         default=DEFAULT_SUPPORT_USERNAME,
         description="Username технической поддержки для подачи заявки в админы",
+    )
+    relay_channel_id: int | None = Field(
+        default=None,
+        description="ID служебного relay-канала для рассылок с Premium-контентом (RELAY_CHANNEL_ID)",
     )
 
     @field_validator("bot_token")
@@ -95,6 +101,18 @@ class Settings(BaseModel):
         return list(dict.fromkeys(parsed))
 
 
+def _relay_channel_id_from_env() -> int | None:
+    """RELAY_CHANNEL_ID из env: не задан/пусто -> дефолтный канал; 0/нечисло -> None (выкл)."""
+    raw_value = os.getenv("RELAY_CHANNEL_ID", "").strip()
+    if not raw_value:
+        return DEFAULT_RELAY_CHANNEL_ID
+    try:
+        parsed = int(raw_value)
+    except ValueError:
+        return None
+    return parsed or None
+
+
 def load_settings() -> Settings:
     """Читает env и возвращает провалидированные настройки (падает с понятным текстом)."""
     missing = [
@@ -115,6 +133,7 @@ def load_settings() -> Settings:
         channel_url=os.getenv("CHANNEL_URL", DEFAULT_CHANNEL_URL),
         rules_post_url=os.getenv("RULES_POST_URL", DEFAULT_RULES_POST_URL),
         support_username=os.getenv("SUPPORT_USERNAME", DEFAULT_SUPPORT_USERNAME),
+        relay_channel_id=_relay_channel_id_from_env(),
     )
 
 

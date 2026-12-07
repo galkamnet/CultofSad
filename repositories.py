@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 import string
@@ -63,7 +64,7 @@ async def ensure_user(conn: aiosqlite.Connection, tg_user_id: int) -> aiosqlite.
         """
         INSERT INTO users (tg_user_id)
         VALUES (?)
-        ON CONFLICT (tg_user_id) DO UPDATE SET tg_user_id = EXCLUDED.tg_user_id
+        ON CONFLICT (tg_user_id) DO UPDATE SET tg_user_id = EXCLUDED.tg_user_id, is_bot_blocked = 0
         RETURNING *
         """,
         tg_user_id,
@@ -1604,6 +1605,308 @@ async def random_active_bond(conn: aiosqlite.Connection) -> Any | None:
         """,
     )
     return rows[0] if rows else None
+
+
+async def update_user_block_status(
+    conn: aiosqlite.Connection, tg_user_id: int, is_blocked: bool = True
+) -> None:
+    """Помечает пользователя заблокировавшим бота (он исключается из рассылок)."""
+    await _execute(
+        conn,
+        "UPDATE users SET is_bot_blocked = ? WHERE tg_user_id = ?",
+        1 if is_blocked else 0,
+        tg_user_id,
+    )
+
+
+async def count_clean_users(conn: aiosqlite.Connection) -> int:
+    """Число пользователей, не заблокировавших бота."""
+    value = await _fetchval(
+        conn, "SELECT COUNT(*) FROM users WHERE COALESCE(is_bot_blocked, 0) = 0"
+    )
+    return int(value or 0)
+
+
+async def list_clean_user_tg_ids(conn: aiosqlite.Connection) -> list[int]:
+    """Telegram ID чистых пользователей для рассылки."""
+    rows = await _fetchall(
+        conn,
+        "SELECT tg_user_id FROM users WHERE COALESCE(is_bot_blocked, 0) = 0 ORDER BY id ASC",
+    )
+    return [int(row[0]) for row in rows]
+
+
+async def create_broadcast_campaign(
+    conn: aiosqlite.Connection,
+    *,
+    owner_id: int,
+    total_targets: int,
+    is_silent: bool,
+    payload: dict[str, Any],
+    status: str = "running",
+) -> aiosqlite.Row:
+    """Создаёт кампанию рассылки с JSON-payload."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO broadcast_campaigns (owner_id, total_targets, sent_count, blocked_count, error_count, status, is_silent, message_payload)
+        VALUES (?, ?, 0, 0, 0, ?, ?, ?)
+        RETURNING *
+        """,
+        owner_id,
+        total_targets,
+        status,
+        1 if is_silent else 0,
+        json.dumps(payload, ensure_ascii=False),
+    )
+
+
+async def get_broadcast_campaign_by_id(
+    conn: aiosqlite.Connection, campaign_id: int
+) -> aiosqlite.Row | None:
+    """Возвращает кампанию по id."""
+    return await _fetchone(conn, "SELECT * FROM broadcast_campaigns WHERE id = ?", campaign_id)
+
+
+async def list_broadcast_campaigns(
+    conn: aiosqlite.Connection, limit: int = 10
+) -> list[Any]:
+    """Последние кампании рассылки для истории."""
+    return await _fetchall(
+        conn,
+        "SELECT * FROM broadcast_campaigns ORDER BY created_at DESC, id DESC LIMIT ?",
+        limit,
+    )
+
+
+async def finish_broadcast_campaign(
+    conn: aiosqlite.Connection,
+    campaign_id: int,
+    *,
+    sent: int,
+    blocked: int,
+    errors: int,
+    status: str = "completed",
+) -> aiosqlite.Row | None:
+    """Завершает кампанию и записывает итоговые счётчики."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE broadcast_campaigns
+        SET sent_count = ?, blocked_count = ?, error_count = ?, status = ?, finished_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        RETURNING *
+        """,
+        sent,
+        blocked,
+        errors,
+        status,
+        campaign_id,
+    )
+
+
+async def save_campaign_stats_image(
+    conn: aiosqlite.Connection, campaign_id: int, stats_image_file_id: str
+) -> None:
+    """Сохраняет file_id сгенерированного PNG-графика кампании."""
+    await _execute(
+        conn,
+        "UPDATE broadcast_campaigns SET stats_image_file_id = ? WHERE id = ?",
+        stats_image_file_id,
+        campaign_id,
+    )
+
+
+def _utc_timestamp_text(offset_seconds: float = 0) -> str:
+    """Текущее UTC-время в формате SQLite CURRENT_TIMESTAMP (+ опциональный сдвиг)."""
+    moment = datetime.now(timezone.utc) + timedelta(seconds=float(offset_seconds))
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def enqueue_broadcast_recipients(
+    conn: aiosqlite.Connection, broadcast_id: int, recipient_tg_ids: list[int]
+) -> int:
+    """Ставит получателей в persistent-очередь кампании (идемпотентно)."""
+    inserted = 0
+    for tg_id in recipient_tg_ids:
+        cursor = await conn.execute(
+            "INSERT OR IGNORE INTO broadcast_recipients (broadcast_id, recipient_tg_id) VALUES (?, ?)",
+            (int(broadcast_id), int(tg_id)),
+        )
+        if cursor.rowcount and int(cursor.rowcount) > 0:
+            inserted += 1
+    await conn.commit()
+    return inserted
+
+
+async def list_due_broadcast_recipients(
+    conn: aiosqlite.Connection, broadcast_id: int, limit: int = 100
+) -> list[Any]:
+    """Готовые к обработке получатели: queued и retry_scheduled с наступившим сроком."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT * FROM broadcast_recipients
+        WHERE broadcast_id = ?
+          AND status IN ('queued', 'retry_scheduled')
+          AND (retry_after_at IS NULL OR retry_after_at <= CURRENT_TIMESTAMP)
+        ORDER BY id ASC
+        LIMIT ?
+        """,
+        int(broadcast_id),
+        int(limit),
+    )
+
+
+async def claim_broadcast_recipient(
+    conn: aiosqlite.Connection, broadcast_id: int, recipient_tg_id: int
+) -> Any | None:
+    """Атомарно переводит получателя queued/retry -> sending. None, если уже занят/готов."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE broadcast_recipients
+        SET status = 'sending', started_at = CURRENT_TIMESTAMP, attempts = attempts + 1
+        WHERE broadcast_id = ?
+          AND recipient_tg_id = ?
+          AND status IN ('queued', 'retry_scheduled')
+          AND (retry_after_at IS NULL OR retry_after_at <= CURRENT_TIMESTAMP)
+        RETURNING *
+        """,
+        int(broadcast_id),
+        int(recipient_tg_id),
+    )
+
+
+async def mark_broadcast_recipient_sent(
+    conn: aiosqlite.Connection, recipient_row_id: int, tg_message_id: int | None
+) -> None:
+    """Отмечает успешную доставку и сохраняет id сообщения у получателя."""
+    await _execute(
+        conn,
+        """
+        UPDATE broadcast_recipients
+        SET status = 'sent', sent_at = CURRENT_TIMESTAMP, tg_message_id = ?, last_error = NULL, retry_after_at = NULL
+        WHERE id = ?
+        """,
+        int(tg_message_id) if tg_message_id is not None else None,
+        int(recipient_row_id),
+    )
+
+
+async def mark_broadcast_recipient_blocked(
+    conn: aiosqlite.Connection, recipient_row_id: int, error: str | None = None
+) -> None:
+    """Отмечает получателя заблокировавшим бота."""
+    await _execute(
+        conn,
+        "UPDATE broadcast_recipients SET status = 'blocked', last_error = ? WHERE id = ?",
+        (error or "bot blocked")[:500],
+        int(recipient_row_id),
+    )
+
+
+async def mark_broadcast_recipient_failed(
+    conn: aiosqlite.Connection, recipient_row_id: int, error: str | None = None
+) -> None:
+    """Отмечает получателя как окончательно недоставленного."""
+    await _execute(
+        conn,
+        "UPDATE broadcast_recipients SET status = 'failed', last_error = ? WHERE id = ?",
+        (error or "failed")[:500],
+        int(recipient_row_id),
+    )
+
+
+async def mark_broadcast_recipient_skipped(
+    conn: aiosqlite.Connection,
+    recipient_row_id: int,
+    tg_message_id: int | None = None,
+    error: str | None = None,
+) -> None:
+    """Отмечает пропуск оригинала (доставлена заглушка «[Медиа недоступно]»)."""
+    await _execute(
+        conn,
+        """
+        UPDATE broadcast_recipients
+        SET status = 'skipped', tg_message_id = ?, last_error = ?
+        WHERE id = ?
+        """,
+        int(tg_message_id) if tg_message_id is not None else None,
+        (error or "skipped")[:500],
+        int(recipient_row_id),
+    )
+
+
+async def schedule_broadcast_recipient_retry(
+    conn: aiosqlite.Connection,
+    recipient_row_id: int,
+    *,
+    retry_after_seconds: float,
+    error: str | None = None,
+) -> None:
+    """Ставит получателя в retry_scheduled с моментом следующей попытки."""
+    await _execute(
+        conn,
+        """
+        UPDATE broadcast_recipients
+        SET status = 'retry_scheduled', retry_after_at = ?, last_error = ?
+        WHERE id = ?
+        """,
+        _utc_timestamp_text(float(retry_after_seconds)),
+        (error or "retry scheduled")[:500],
+        int(recipient_row_id),
+    )
+
+
+async def recover_stuck_broadcast_recipients(
+    conn: aiosqlite.Connection, broadcast_id: int, older_than_minutes: int = 5
+) -> int:
+    """Возвращает зависшие sending-записи старше порога обратно в queued."""
+    cursor = await conn.execute(
+        """
+        UPDATE broadcast_recipients
+        SET status = 'queued', started_at = NULL
+        WHERE broadcast_id = ?
+          AND status = 'sending'
+          AND started_at IS NOT NULL
+          AND started_at <= datetime('now', ?)
+        """,
+        (int(broadcast_id), f"-{int(older_than_minutes)} minutes"),
+    )
+    await conn.commit()
+    return int(cursor.rowcount or 0)
+
+
+async def count_broadcast_recipients_by_status(
+    conn: aiosqlite.Connection, broadcast_id: int
+) -> dict[str, int]:
+    """Счётчики получателей кампании по статусам."""
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT status, COUNT(*) FROM broadcast_recipients
+        WHERE broadcast_id = ?
+        GROUP BY status
+        """,
+        int(broadcast_id),
+    )
+    return {str(row[0]): int(row[1] or 0) for row in rows}
+
+
+async def get_next_broadcast_retry_at(
+    conn: aiosqlite.Connection, broadcast_id: int
+) -> str | None:
+    """Ближайший момент retry_scheduled-получателя кампании (или None)."""
+    value = await _fetchval(
+        conn,
+        """
+        SELECT MIN(retry_after_at) FROM broadcast_recipients
+        WHERE broadcast_id = ? AND status = 'retry_scheduled' AND retry_after_at IS NOT NULL
+        """,
+        int(broadcast_id),
+    )
+    return str(value) if value else None
 
 
 async def create_ticket(

@@ -32,3 +32,11 @@ class AdminPanelStates(StatesGroup):
     """Состояния панели обычного администратора."""
 
     waiting_reply_text = State()
+
+
+class BroadcastStates(StatesGroup):
+    """Состояния создания рассылки владельцем."""
+
+    confirming_audience = State()
+    composing_content = State()
+    previewing = State()
