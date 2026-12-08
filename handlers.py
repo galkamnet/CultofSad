@@ -21,6 +21,7 @@ import repositories as repo
 from config import settings
 from database import get_conn
 from keyboards import categories_keyboard, ticket_card_keyboard, welcome_menu_keyboard
+from middleware import HasReplyTo
 from models import format_display_tag, normalize_tag_for_storage
 from states import TicketCreation
 from utils import _field
@@ -568,7 +569,7 @@ async def user_followup_message(message: Message, bot: Bot) -> None:
     await message.answer("Сообщение отправлено в ваше обращение.")
 
 
-@admin_router.message(F.chat.id == settings.admin_group_id)
+@admin_router.message(F.chat.id == settings.admin_group_id, HasReplyTo())
 async def admin_group_reply(message: Message, bot: Bot) -> None:
     """Reply админа на карточку/сообщение тикета уходит пользователю под его тегом."""
     if message.reply_to_message is None or message.from_user is None:

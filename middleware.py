@@ -14,6 +14,13 @@ from utils import _field
 ADMIN_ROLES = {"admin", "co_owner", "owner"}
 
 
+class HasReplyTo(BaseFilter):
+    """True, если сообщение — ответ на другое сообщение (в т.ч. на карточку тикета)."""
+
+    async def __call__(self, event: Union[Message, CallbackQuery]) -> bool:
+        return getattr(event, "reply_to_message", None) is not None
+
+
 class IsAdminCommandAllowed(BaseFilter):
     """Пропускает событие только active admin/co_owner/owner из БД.
 

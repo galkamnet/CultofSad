@@ -15,7 +15,8 @@ from aiogram import Bot, Dispatcher, Router
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import settings
-from database import close_db, create_tables, init_db, seed_default_data
+from database import close_db, create_tables, get_conn, init_db, seed_default_data
+import repositories as repo
 from handlers import admin_router, user_router
 from admin_handlers import router as admin_panel_router
 from broadcast_handlers import router as broadcast_router
@@ -24,6 +25,7 @@ from owner_handlers import router as owner_router
 from rp_handlers import router as rp_router
 from summons import summons_worker
 from summons_handlers import router as summons_router
+from trigger_handlers import TriggerMentionMiddleware, refresh_trigger_cache
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,7 +57,30 @@ def build_dispatcher() -> Dispatcher:
     ):
         _detach_router(router)
         dispatcher.include_router(router)
+    dispatcher.message.outer_middleware(TriggerMentionMiddleware())
     return dispatcher
+
+
+async def daily_archive_task(bot: Bot) -> None:
+    """Раз в 24 часа переносит старые закрытые тикеты в tickets_archive."""
+    while True:
+        try:
+            archived_count = await repo.archive_old_tickets(
+                get_conn(), settings.ticket_archive_days
+            )
+            if archived_count > 0:
+                logger.info("[ARCHIVE] Moved %s tickets to archive.", archived_count)
+                for owner_id in settings.owner_ids:
+                    try:
+                        await bot.send_message(
+                            owner_id,
+                            f"🗃️ Архивация: {archived_count} тикетов перенесено в архив.",
+                        )
+                    except Exception:
+                        logger.warning("[ARCHIVE] owner notify failed", exc_info=True)
+        except Exception:
+            logger.exception("[ARCHIVE] archive run failed")
+        await asyncio.sleep(86400)
 
 
 async def run_init_db() -> None:
@@ -75,9 +100,11 @@ async def run_bot() -> None:
     try:
         await create_tables(conn)
         await seed_default_data(conn)
+        await refresh_trigger_cache(conn)
         bot = Bot(settings.bot_token)
         dispatcher = build_dispatcher()
         worker_task = asyncio.create_task(summons_worker(bot))
+        archive_task = asyncio.create_task(daily_archive_task(bot))
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             logger.info("Бот запущен, начинаю polling…")
@@ -87,7 +114,8 @@ async def run_bot() -> None:
             )
         finally:
             worker_task.cancel()
-            await asyncio.gather(worker_task, return_exceptions=True)
+            archive_task.cancel()
+            await asyncio.gather(worker_task, archive_task, return_exceptions=True)
             await bot.session.close()
     finally:
         await close_db()

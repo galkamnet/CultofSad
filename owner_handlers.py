@@ -22,7 +22,8 @@ from config import settings
 from database import get_conn
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, is_valid_display_tag
-from states import OwnerPanel, OwnerStatsMenu
+from states import MentionTriggerStates, OwnerPanel, OwnerStatsMenu
+from trigger_handlers import refresh_trigger_cache
 from utils import _field
 
 logger = logging.getLogger(__name__)
@@ -168,6 +169,7 @@ def _main_keyboard() -> InlineKeyboardMarkup:
     builder.row(_button("📂 Категории", "owner:cats"))
     builder.row(_button("🔐 Доступы к категориям", "owner:access"))
     builder.row(_button("📢 Рассылки", "broadcast:start"))
+    builder.row(_button("🔔 Триггеры", "triggers:menu"))
     builder.row(_button("🛡 Модерация", "owner:moderation"))
     builder.row(_button("🛡 Безопасность", "owner:security"))
     builder.row(_button("🔄 Обновить", "owner:menu"))
@@ -1393,3 +1395,199 @@ async def owner_category_rename_input(message: Message, state: FSMContext) -> No
         return
     await state.clear()
     await message.answer(_category_detail_text(updated), reply_markup=_category_keyboard(updated))
+
+
+_TRIGGER_TAG_PATTERN = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 ]+$")
+
+
+def _triggers_keyboard(rows: Any) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for row in rows or []:
+        trigger_id = _field(row, "id")
+        is_active = _field(row, "is_active", 1)
+        builder.row(
+            _button("⏸ Выключить" if is_active else "▶ Включить", f"triggers:toggle:{trigger_id}"),
+            _button("🗑 Удалить", f"triggers:delete:{trigger_id}"),
+        )
+    builder.row(_button("➕ Добавить триггер", "triggers:add"))
+    builder.row(_button("🔄 Обновить кэш", "triggers:refresh"))
+    builder.row(_button("⬅️ В главное меню", "owner:menu"))
+    return builder.as_markup()
+
+
+async def _render_triggers(callback: CallbackQuery, conn: Any) -> None:
+    rows = await repo.list_mention_triggers(conn)
+    if not rows:
+        text = "🔔 Триггеры-упоминания\nПока нет ни одного триггера."
+    else:
+        lines = ["🔔 Триггеры-упоминания:"]
+        for row in rows:
+            state_mark = "🟢" if _field(row, "is_active", 1) else "⚫ выкл"
+            lines.append(
+                f"• {state_mark} «{_field(row, 'tag')}» → {_field(row, 'display_tag')} "
+                f"(tg {_field(row, 'tg_user_id')})"
+            )
+        text = "\n".join(lines)
+    await _edit_callback(callback, text, _triggers_keyboard(rows))
+
+
+def _trigger_admins_keyboard(admins: Any) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for admin in admins or []:
+        label = str(_field(admin, "display_tag") or _field(admin, "tg_user_id"))
+        builder.row(_button(label, f"triggers:admin:{_field(admin, 'id')}"))
+    builder.row(_button("⬅️ К триггерам", "triggers:menu"))
+    return builder.as_markup()
+
+
+@router.callback_query(F.data.startswith("triggers:"), IsOwnerFilter())
+async def triggers_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    """Панель триггеров: список, добавление (FSM), toggle/delete, refresh кэша."""
+    if callback.from_user is None or callback.data is None:
+        return
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        await _answer_callback(callback, "⛔ Access Denied", show_alert=True)
+        return
+    if not await repo.try_mark_callback_processed(conn, callback.id):
+        await _answer_callback(callback, "Уже обрабатывается…")
+        return
+    if await _panel_admin(conn, callback.from_user.id) is None:
+        await _answer_callback(callback, "⛔ Access Denied", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "menu":
+        await state.clear()
+        await _render_triggers(callback, conn)
+        return
+
+    if action == "refresh":
+        await refresh_trigger_cache(conn)
+        await _render_triggers(callback, conn)
+        await _answer_callback(callback, "Кэш обновлён")
+        return
+
+    if action == "add":
+        await state.set_data({})
+        await state.set_state(MentionTriggerStates.waiting_tag)
+        await _edit_callback(
+            callback,
+            "Введите тег триггера без # (только буквы, цифры и пробелы):",
+            _back_keyboard("triggers:menu"),
+        )
+        return
+
+    if action == "admin":
+        if await state.get_state() != MentionTriggerStates.choosing_admin.state:
+            await _answer_callback(callback, "Сначала введите тег.", show_alert=True)
+            return
+        try:
+            admin_id = int(parts[2])
+        except (IndexError, ValueError):
+            admin_id = 0
+        admin = await repo.get_admin_by_id(conn, admin_id) if admin_id else None
+        if admin is None:
+            await _answer_callback(callback, "Админ не найден.", show_alert=True)
+            return
+        data = await state.get_data()
+        tag = str(data.get("tag") or "")
+        if not tag:
+            await _answer_callback(callback, "Сначала введите тег.", show_alert=True)
+            return
+        await state.update_data(chosen_admin_id=admin_id)
+        await state.set_state(MentionTriggerStates.confirming)
+        builder = InlineKeyboardBuilder()
+        builder.row(
+            _button("✅ Добавить", "triggers:confirm"),
+            _button("❌ Отмена", "triggers:cancel_add"),
+        )
+        await _edit_callback(
+            callback,
+            f"Добавить триггер «{tag}» → {_field(admin, 'display_tag')} (tg {_field(admin, 'tg_user_id')})?",
+            builder.as_markup(),
+        )
+        return
+
+    if action == "confirm":
+        if await state.get_state() != MentionTriggerStates.confirming.state:
+            await _answer_callback(callback, "Нечего подтверждать.", show_alert=True)
+            return
+        data = await state.get_data()
+        tag = str(data.get("tag") or "")
+        admin_id = data.get("chosen_admin_id")
+        if not tag or not isinstance(admin_id, int):
+            await state.clear()
+            await _answer_callback(callback, "Данные устарели.", show_alert=True)
+            return
+        if await repo.find_mention_trigger_by_tag_ci(conn, tag) is not None:
+            await state.clear()
+            await _answer_callback(callback, "Такой триггер уже есть.", show_alert=True)
+            await _render_triggers(callback, conn)
+            return
+        await repo.create_mention_trigger(conn, tag, admin_id)
+        await refresh_trigger_cache(conn)
+        await state.clear()
+        await _render_triggers(callback, conn)
+        await _answer_callback(callback, "Триггер добавлен")
+        return
+
+    if action == "cancel_add":
+        await state.clear()
+        await _render_triggers(callback, conn)
+        return
+
+    if action in ("toggle", "delete"):
+        try:
+            trigger_id = int(parts[2])
+        except (IndexError, ValueError):
+            trigger_id = 0
+        rows = await repo.list_mention_triggers(conn)
+        current = next(
+            (row for row in rows if int(_field(row, "id")) == trigger_id), None
+        )
+        if current is None:
+            await _answer_callback(callback, "Триггер не найден.", show_alert=True)
+            return
+        if action == "toggle":
+            await repo.set_mention_trigger_active(
+                conn, trigger_id, not bool(_field(current, "is_active", 1))
+            )
+        else:
+            await repo.delete_mention_trigger(conn, trigger_id)
+        await refresh_trigger_cache(conn)
+        await _render_triggers(callback, conn)
+        return
+
+    await _answer_callback(callback, "Неизвестное действие.", show_alert=True)
+
+
+@router.message(StateFilter(MentionTriggerStates.waiting_tag), IsOwnerFilter())
+async def trigger_tag_input(message: Message, state: FSMContext) -> None:
+    """Ввод тега триггера: валидация, проверка дубля, затем выбор админа."""
+    if await _require_panel_message(message, state) is None:
+        return
+    tag = (message.text or "").strip()
+    if not tag or len(tag) > 64 or not _TRIGGER_TAG_PATTERN.match(tag):
+        await message.answer(
+            "Ошибка: тег — только буквы, цифры и пробелы (без #), до 64 символов."
+        )
+        return
+    conn = get_conn()
+    if await repo.find_mention_trigger_by_tag_ci(conn, tag) is not None:
+        await message.answer("Такой триггер уже существует.")
+        return
+    admins = await repo.list_admins_with_categories(conn)
+    if not admins:
+        await state.clear()
+        await message.answer("Администраторов пока нет — некого назначать.")
+        return
+    await state.update_data(tag=tag)
+    await state.set_state(MentionTriggerStates.choosing_admin)
+    await message.answer(
+        f"Тег «{tag}» принят. Выберите админа:",
+        reply_markup=_trigger_admins_keyboard(admins),
+    )

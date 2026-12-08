@@ -40,3 +40,11 @@ class BroadcastStates(StatesGroup):
     confirming_audience = State()
     composing_content = State()
     previewing = State()
+
+
+class MentionTriggerStates(StatesGroup):
+    """Состояния добавления триггера-упоминания в панели владельца."""
+
+    waiting_tag = State()
+    choosing_admin = State()
+    confirming = State()

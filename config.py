@@ -47,6 +47,10 @@ class Settings(BaseModel):
         default=None,
         description="ID служебного relay-канала для рассылок с Premium-контентом (RELAY_CHANNEL_ID)",
     )
+    ticket_archive_days: int = Field(
+        default=90,
+        description="Возраст закрытых тикетов (дней), с которого начинается архивация (TICKET_ARCHIVE_DAYS)",
+    )
 
     @field_validator("bot_token")
     @classmethod
@@ -113,6 +117,18 @@ def _relay_channel_id_from_env() -> int | None:
     return parsed or None
 
 
+def _ticket_archive_days_from_env() -> int:
+    """TICKET_ARCHIVE_DAYS из env: пусто/нечисло/неположительное -> дефолт 90."""
+    raw_value = os.getenv("TICKET_ARCHIVE_DAYS", "").strip()
+    if not raw_value:
+        return 90
+    try:
+        parsed = int(raw_value)
+    except ValueError:
+        return 90
+    return parsed if parsed > 0 else 90
+
+
 def load_settings() -> Settings:
     """Читает env и возвращает провалидированные настройки (падает с понятным текстом)."""
     missing = [
@@ -134,6 +150,7 @@ def load_settings() -> Settings:
         rules_post_url=os.getenv("RULES_POST_URL", DEFAULT_RULES_POST_URL),
         support_username=os.getenv("SUPPORT_USERNAME", DEFAULT_SUPPORT_USERNAME),
         relay_channel_id=_relay_channel_id_from_env(),
+        ticket_archive_days=_ticket_archive_days_from_env(),
     )
 
 

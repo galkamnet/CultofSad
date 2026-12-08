@@ -242,6 +242,16 @@ CREATE TABLE IF NOT EXISTS broadcast_recipients (
 CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_broadcast_status ON broadcast_recipients(broadcast_id, status);
 CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_due ON broadcast_recipients(status, retry_after_at);
 
+-- 16. Триггеры-упоминания в админской группе
+CREATE TABLE IF NOT EXISTS mention_triggers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tag TEXT NOT NULL UNIQUE,
+    admin_internal_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    is_active BOOLEAN DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_mention_triggers_tag ON mention_triggers(tag);
+
 -- Индекс idx_users_not_blocked создаётся в run_migrations ПОСЛЕ ALTER TABLE:
 -- на старой БД колонки ещё нет, и CREATE INDEX в SCHEMA_SQL падает с
 -- "no such column: is_bot_blocked" уже на executescript.
@@ -422,6 +432,36 @@ async def _dedupe_display_tags(conn: aiosqlite.Connection) -> None:
         )
     if updates:
         await conn.commit()
+
+
+async def _ensure_tickets_archive_table(conn: aiosqlite.Connection) -> None:
+    """Создаёт tickets_archive с колонками фактической tickets (+archived_at).
+
+    Структура берётся из PRAGMA table_info(tickets) на момент миграции: без
+    NOT NULL/UNIQUE/FK (архив — снапшот, не должен падать из-за удалённых
+    связанных строк), с PRIMARY KEY на исходном id.
+    """
+    cursor = await conn.execute("PRAGMA table_info(tickets)")
+    rows = await cursor.fetchall()
+    if not rows:
+        return
+    pk_columns = [row for row in rows if row[5]]
+    definitions: list[str] = []
+    for row in rows:
+        column_name = str(row[1])
+        column_type = str(row[2] or "TEXT")
+        definition = f'"{column_name}" {column_type}'
+        if len(pk_columns) == 1 and row[5]:
+            definition += " PRIMARY KEY"
+        definitions.append(definition)
+    definitions.append("archived_at DATETIME DEFAULT CURRENT_TIMESTAMP")
+    await conn.execute(
+        f"CREATE TABLE IF NOT EXISTS tickets_archive ({', '.join(definitions)})"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tickets_archive_archived_at "
+        "ON tickets_archive(archived_at)"
+    )
 
 
 async def run_migrations(conn: aiosqlite.Connection) -> None:
@@ -643,6 +683,21 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_due "
         "ON broadcast_recipients(status, retry_after_at)"
+    )
+    await _ensure_tickets_archive_table(conn)
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS mention_triggers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tag TEXT NOT NULL UNIQUE,
+            admin_internal_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+            is_active BOOLEAN DEFAULT 1,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mention_triggers_tag ON mention_triggers(tag)"
     )
     await conn.execute(
         """

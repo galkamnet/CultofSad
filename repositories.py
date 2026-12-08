@@ -1909,6 +1909,137 @@ async def get_next_broadcast_retry_at(
     return str(value) if value else None
 
 
+async def archive_old_tickets(conn: aiosqlite.Connection, days: int) -> int:
+    """Переносит закрытые тикеты старше N дней в tickets_archive. Возвращает число.
+
+    Атомарно (BEGIN IMMEDIATE): INSERT ... SELECT в архив, затем DELETE из
+    активной таблицы. `messages` и прочие таблицы со ссылками на ticket_id НЕ
+    трогаем: на время DELETE соединение временно переводится в
+    PRAGMA foreign_keys=OFF (вне транзакции — иначе pragma внутри транзакции
+    не действует), чтобы ON DELETE CASCADE не снёс историю. FK включается
+    обратно в finally. Тикеты без closed_at не архивируются.
+    """
+    days_int = int(days)
+    if days_int <= 0:
+        return 0
+
+    ticket_cursor = await conn.execute("PRAGMA table_info(tickets)")
+    ticket_rows = await ticket_cursor.fetchall()
+    if not ticket_rows:
+        return 0
+    ticket_columns = [str(row[1]) for row in ticket_rows]
+    ticket_types = {str(row[1]): str(row[2] or "TEXT") for row in ticket_rows}
+
+    archive_cursor = await conn.execute("PRAGMA table_info(tickets_archive)")
+    archive_rows = await archive_cursor.fetchall()
+    if not archive_rows:
+        raise RuntimeError("tickets_archive отсутствует: выполните миграции (create_tables)")
+    archive_column_names = {str(row[1]) for row in archive_rows}
+    for column_name in ticket_columns:
+        if column_name not in archive_column_names:
+            await conn.execute(
+                f'ALTER TABLE tickets_archive ADD COLUMN "{column_name}" '
+                f"{ticket_types.get(column_name, 'TEXT')}"
+            )
+    await conn.commit()
+
+    columns_sql = ", ".join(f'"{column_name}"' for column_name in ticket_columns)
+    cutoff = _utc_timestamp_text(-days_int * 86400)
+    where_sql = "status = 'closed' AND closed_at IS NOT NULL AND closed_at < ?"
+
+    await conn.commit()
+    await conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        cursor = await conn.execute(
+            f"INSERT INTO tickets_archive ({columns_sql}, archived_at) "
+            f"SELECT {columns_sql}, CURRENT_TIMESTAMP FROM tickets WHERE {where_sql}",
+            (cutoff,),
+        )
+        moved = int(cursor.rowcount or 0)
+        await conn.execute(f"DELETE FROM tickets WHERE {where_sql}", (cutoff,))
+        await conn.commit()
+        return moved
+    except BaseException:
+        await conn.rollback()
+        raise
+    finally:
+        await conn.execute("PRAGMA foreign_keys = ON")
+
+
+async def create_mention_trigger(
+    conn: aiosqlite.Connection, tag: str, admin_internal_id: int
+) -> Any:
+    """Создаёт триггер-упоминание (тег без #, админ — внутренний admins.id)."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO mention_triggers (tag, admin_internal_id)
+        VALUES (?, ?)
+        RETURNING *
+        """,
+        str(tag),
+        int(admin_internal_id),
+    )
+
+
+async def list_mention_triggers(conn: aiosqlite.Connection) -> list[Any]:
+    """Все триггеры с данными админа для панели владельца."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT t.id, t.tag, t.admin_internal_id, t.is_active, t.created_at,
+               a.display_tag, a.tg_user_id, a.is_active AS admin_is_active
+        FROM mention_triggers t
+        JOIN admins a ON a.id = t.admin_internal_id
+        ORDER BY t.id ASC
+        """
+    )
+
+
+async def list_active_mention_triggers(conn: aiosqlite.Connection) -> list[Any]:
+    """Активные триггеры для кэша уведомлений (статус админа не учитывается)."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT t.tag, t.admin_internal_id, a.tg_user_id
+        FROM mention_triggers t
+        JOIN admins a ON a.id = t.admin_internal_id
+        WHERE t.is_active = 1
+        ORDER BY t.id ASC
+        """
+    )
+
+
+async def find_mention_trigger_by_tag_ci(conn: aiosqlite.Connection, tag: str) -> Any | None:
+    """Триггер по тегу без учёта регистра (SQLite lower() не знает кириллицу)."""
+    wanted = str(tag).casefold()
+    rows = await _fetchall(conn, "SELECT * FROM mention_triggers")
+    for row in rows:
+        if str(row["tag"]).casefold() == wanted:
+            return row
+    return None
+
+
+async def set_mention_trigger_active(
+    conn: aiosqlite.Connection, trigger_id: int, is_active: bool
+) -> None:
+    """Включает/выключает триггер."""
+    await _execute(
+        conn,
+        "UPDATE mention_triggers SET is_active = ? WHERE id = ?",
+        1 if is_active else 0,
+        int(trigger_id),
+    )
+
+
+async def delete_mention_trigger(conn: aiosqlite.Connection, trigger_id: int) -> None:
+    """Удаляет триггер."""
+    await _execute(
+        conn, "DELETE FROM mention_triggers WHERE id = ?", int(trigger_id)
+    )
+
+
 async def create_ticket(
     conn: aiosqlite.Connection,
     *,
