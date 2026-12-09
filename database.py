@@ -315,6 +315,13 @@ CREATE TABLE IF NOT EXISTS moderation_logs (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_modlogs_created ON moderation_logs(created_at);
+
+-- 17. Служебные флаги бота (ключ-значение). Не статистика: состояние/идемпотентность.
+CREATE TABLE IF NOT EXISTS bot_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 

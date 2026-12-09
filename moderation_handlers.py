@@ -4,6 +4,8 @@
 пользователь и обычный admin не проходят фильтры, и сообщение уходит дальше
 в пользовательский роутер как обычный текст (изоляция служебных команд).
 Повторная проверка роли выполняется внутри каждого хендлера.
+/unblock_spam — только активный owner/co_owner (IsOwnerFilter), как и другие
+   владельческие команды.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from aiogram.types import Message
 import repositories as repo
 from config import settings
 from database import get_conn
+from anti_spam import ticket_spam
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag
 from owner_handlers import IsOwnerFilter, _blocked_by_owner_protection
@@ -520,6 +523,43 @@ async def cmd_ban_user(message: Message, bot: Bot) -> None:
         f"🚫 Пользователь {tg_user_id} забанен (срок: {until}).\n"
         f"Закрыто его открытых тикетов: {closed}."
         + (f"\nПричина: {reason}" if reason else "")
+    )
+
+
+@router.message(Command("unblock_spam"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
+async def cmd_unblock_spam(message: Message) -> None:
+    """/unblock_spam <tg_id> — снимает блок анти-спама и сбрасывает счётчик тикетов.
+
+    Доступно только активным owner/co_owner из БД (IsOwnerFilter).
+    """
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    actor = await repo.get_admin_by_tg_id(conn, message.from_user.id)
+    if actor is None:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Использование: /unblock_spam <tg_id>")
+        return
+    target_tg_id = int(parts[1])
+    ticket_spam.unblock(target_tg_id)
+    await repo.log_moderation_action(
+        conn,
+        actor_admin_id=int(_field(actor, "id")),
+        action="unblock_spam",
+        target_type="user",
+        target_tg_user_id=target_tg_id,
+        reason="manual unlock by admin",
+    )
+    logger.info(
+        "[MODERATION] unblock_spam by admin_id=%s target_tg_id=%s",
+        _field(actor, "id"),
+        target_tg_id,
+    )
+    await message.answer(
+        f"✅ Блок анти-спама снят для user_id {target_tg_id}. "
+        "Счётчик тикетов сброшен, новый тикет разрешён."
     )
 
 

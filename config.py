@@ -20,6 +20,28 @@ DEFAULT_CHANNEL_URL = "https://t.me/CU666LTssaDD"
 DEFAULT_RELAY_CHANNEL_ID = -1005697738595
 DEFAULT_RULES_POST_URL = "https://t.me/CULTOFTHESADER/3"
 DEFAULT_SUPPORT_USERNAME = "@TEH33helL7bot"
+DEFAULT_ADMIN_WEEKLY_MESSAGE_NORM = 200
+
+
+def _admin_weekly_message_norm_from_env() -> int:
+    """ADMIN_WEEKLY_MESSAGE_NORM: пусто/нечисло/<=0 -> дефолт 200."""
+    raw_value = os.getenv("ADMIN_WEEKLY_MESSAGE_NORM", "").strip()
+    if not raw_value:
+        return DEFAULT_ADMIN_WEEKLY_MESSAGE_NORM
+    try:
+        parsed = int(raw_value)
+    except ValueError:
+        return DEFAULT_ADMIN_WEEKLY_MESSAGE_NORM
+    return parsed if parsed > 0 else DEFAULT_ADMIN_WEEKLY_MESSAGE_NORM
+
+
+# Еженедельная норма сообщений на администратора (читается из .env).
+ADMIN_WEEKLY_MESSAGE_NORM: int = _admin_weekly_message_norm_from_env()
+
+# Анти-спам тикетов (in-memory, сбрасывается при рестарте бота).
+SPAM_MAX_TICKETS = 3
+SPAM_WINDOW_MINUTES = 15
+SPAM_BLOCK_DURATION_MINUTES = 60
 
 
 class Settings(BaseModel):
@@ -50,6 +72,22 @@ class Settings(BaseModel):
     ticket_archive_days: int = Field(
         default=90,
         description="Возраст закрытых тикетов (дней), с которого начинается архивация (TICKET_ARCHIVE_DAYS)",
+    )
+    spam_max_tickets: int = Field(
+        default=SPAM_MAX_TICKETS,
+        description="Максимум тикетов за окно SPAM_WINDOW_MINUTES (SPAM_MAX_TICKETS)",
+    )
+    spam_window_minutes: int = Field(
+        default=SPAM_WINDOW_MINUTES,
+        description="Окно подсчёта тикетов для анти-спама, минуты (SPAM_WINDOW_MINUTES)",
+    )
+    spam_block_duration_minutes: int = Field(
+        default=SPAM_BLOCK_DURATION_MINUTES,
+        description="Блокировка новых тикетов при нарушении лимита, минуты (SPAM_BLOCK_DURATION_MINUTES)",
+    )
+    admin_weekly_message_norm: int = Field(
+        default=ADMIN_WEEKLY_MESSAGE_NORM,
+        description="Норма сообщений за неделю на администратора (ADMIN_WEEKLY_MESSAGE_NORM)",
     )
 
     @field_validator("bot_token")
@@ -129,6 +167,18 @@ def _ticket_archive_days_from_env() -> int:
     return parsed if parsed > 0 else 90
 
 
+def _spam_counter_from_env(name: str, default: int) -> int:
+    """Общий парсер счётчиков: пусто/нечисло/<1 -> default."""
+    raw_value = os.getenv(name, "").strip()
+    if not raw_value:
+        return default
+    try:
+        parsed = int(raw_value)
+    except ValueError:
+        return default
+    return parsed if parsed >= 1 else default
+
+
 def load_settings() -> Settings:
     """Читает env и возвращает провалидированные настройки (падает с понятным текстом)."""
     missing = [
@@ -151,6 +201,12 @@ def load_settings() -> Settings:
         support_username=os.getenv("SUPPORT_USERNAME", DEFAULT_SUPPORT_USERNAME),
         relay_channel_id=_relay_channel_id_from_env(),
         ticket_archive_days=_ticket_archive_days_from_env(),
+        spam_max_tickets=_spam_counter_from_env("SPAM_MAX_TICKETS", SPAM_MAX_TICKETS),
+        spam_window_minutes=_spam_counter_from_env("SPAM_WINDOW_MINUTES", SPAM_WINDOW_MINUTES),
+        spam_block_duration_minutes=_spam_counter_from_env(
+            "SPAM_BLOCK_DURATION_MINUTES", SPAM_BLOCK_DURATION_MINUTES
+        ),
+        admin_weekly_message_norm=ADMIN_WEEKLY_MESSAGE_NORM,
     )
 
 

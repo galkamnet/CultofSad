@@ -1223,6 +1223,26 @@ async def get_active_panel_owners(conn: aiosqlite.Connection) -> list[Any]:
     )
 
 
+async def get_bot_state(conn: aiosqlite.Connection, key: str) -> str | None:
+    """Служебное значение из bot_state (или None). Не статистика: флаги/состояние."""
+    row = await _fetchone(conn, "SELECT value FROM bot_state WHERE key = ?", key)
+    return row[0] if row is not None else None
+
+
+async def set_bot_state(conn: aiosqlite.Connection, key: str, value: str) -> None:
+    """Сохраняет служебное значение в bot_state (upsert)."""
+    await _execute(
+        conn,
+        """
+        INSERT INTO bot_state (key, value, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+        """,
+        key,
+        value,
+    )
+
+
 async def try_mark_summons_callback(
     conn: aiosqlite.Connection,
     callback_id: str,

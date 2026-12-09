@@ -21,6 +21,15 @@ import repositories as repo
 from config import settings
 from database import get_conn
 from keyboards import categories_keyboard, ticket_card_keyboard, welcome_menu_keyboard
+from anti_spam import (
+    EMERGENCY_ALERT_TEMPLATE,
+    SPAM_ALERT_TEMPLATE,
+    alert_admins,
+    is_emergency_text,
+    is_spam_exempt,
+    ticket_spam,
+    wait_message,
+)
 from middleware import HasReplyTo
 from models import format_display_tag, normalize_tag_for_storage
 from states import TicketCreation
@@ -458,12 +467,38 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
         await message.answer("Поддерживаются текст, фото, видео и документы.")
         return
 
+    # Анти-спам: новые тикеты ограничены, владельцы/co-owner не ограничены.
+    user_tg_id = int(message.from_user.id)
+    exempt = await is_spam_exempt(user_tg_id)
+    if not exempt:
+        is_emergency = is_emergency_text(message.text)
+        # allow_emergency фиксирует попытку: срочные запросы не чаще раза в 10 минут.
+        emergency_ok = is_emergency and ticket_spam.allow_emergency(user_tg_id)
+
+        verdict = ticket_spam.check(user_tg_id)
+        if not verdict.allowed and not emergency_ok:
+            if verdict.block_just_set:
+                await alert_admins(
+                    bot, SPAM_ALERT_TEMPLATE.format(user_id=user_tg_id)
+                )
+            await message.answer(wait_message(verdict.wait_minutes))
+            # Не отдаём сообщение дальше: иначе оно уедет в открытый тикет
+            # (user_followup_message), хотя тикет создать нельзя.
+            return True
+
+        if emergency_ok:
+            await alert_admins(
+                bot, EMERGENCY_ALERT_TEMPLATE.format(user_id=user_tg_id)
+            )
+
     ticket = await repo.create_ticket(
         conn,
         user_id=_field(user, "id"),
         category_id=category_id,
         public_ref=make_public_ref(),
     )
+    if not exempt:
+        ticket_spam.register(user_tg_id)
     ticket_id = _field(ticket, "id")
     access_admins = await repo.get_admins_by_category(
         conn, category_id, include_universal=True

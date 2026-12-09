@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.base import Filter as BaseFilter
@@ -22,6 +22,7 @@ from config import settings
 from database import get_conn
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, is_valid_display_tag
+from norm_report import run_weekly_norm_report
 from states import MentionTriggerStates, OwnerPanel, OwnerStatsMenu
 from trigger_handlers import refresh_trigger_cache
 from utils import _field
@@ -743,6 +744,154 @@ async def _render_admin_stats(
     builder.row(_button("📊 Статистика администрации", f"owner:stats_period:{period}"))
     builder.row(_button("⬅️ К администратору", f"owner:admin:{admin_id}"))
     await _edit_callback(callback, text, builder.as_markup())
+
+
+OWNER_STATS_PERIOD_LABELS = {
+    "week": "📅 Неделя",
+    "month": "🗓️ Месяц",
+    "all_time": "♾️ Все время",
+}
+OWNER_STATS_PERIOD_WORDS = {
+    "week": "неделю",
+    "month": "месяц",
+    "all_time": "всё время",
+}
+OWNER_STATS_CALLBACK_PREFIX = "owner_stats_period:"
+OWNER_STATS_TOP_LIMIT = 3
+
+
+def _format_owner_handle(tag: object) -> str:
+    """Форматирует тег админа как @handle без ведущих '#' или '@'."""
+    value = str(tag or "").strip()
+    value = value.lstrip("#").lstrip("@")
+    return f"@{value}" if value else "@"
+
+
+def _sum_owner_stat(summary: list[dict[str, Any]], key: str) -> int:
+    return sum(int(item.get(key) or 0) for item in summary)
+
+
+def _top_owner_stats(summary: list[dict[str, Any]], limit: int = 3) -> list[dict[str, Any]]:
+    """Топ по сообщениям; действия — tie-breaker, id — стабильный порядок."""
+    return sorted(
+        summary,
+        key=lambda item: (
+            int(item.get("messages_count") or 0),
+            int(item.get("actions_count") or 0),
+            int(item.get("admin_id") or 0),
+        ),
+        reverse=True,
+    )[:limit]
+
+
+def format_owner_stats_report(summary: list[dict[str, Any]], period: str) -> str:
+    """Собирает текст сводки из уже посчитанной сводки репозитория."""
+    if period not in OWNER_STATS_PERIOD_LABELS:
+        period = "all_time"
+    total_messages = _sum_owner_stat(summary, "messages_count")
+    # В существующей сводке нет отдельного счётчика закрытых тикетов;
+    # tickets_taken — единственный тикетный показатель за период.
+    total_tickets = _sum_owner_stat(summary, "tickets_taken")
+    top = _top_owner_stats(summary, OWNER_STATS_TOP_LIMIT)
+    top_text = ", ".join(
+        f"{_format_owner_handle(item.get('display_tag'))} "
+        f"({int(item.get('messages_count') or 0)})"
+        for item in top
+    ) or "—"
+    lines = [
+        f"📊 Статистика команды за {OWNER_STATS_PERIOD_WORDS.get(period, period)}",
+        f"👥 Активных админов: {len(summary)}",
+        f"📨 Всего сообщений: {total_messages}",
+        f"🎫 Закрыто тикетов: {total_tickets}",
+        # В существующей статистике не отслеживается время первого ответа,
+        # поэтому по требованию не добавляем новые расчёты — показываем «—».
+        "⏱️ Ср. время ответа: — мин",
+        f"🔝 Топ-3: {top_text}",
+    ]
+    return "\n".join(lines)
+
+
+def _owner_stats_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        *[
+            _button(label, f"{OWNER_STATS_CALLBACK_PREFIX}{value}")
+            for value, label in OWNER_STATS_PERIOD_LABELS.items()
+        ]
+    )
+    builder.row(_button("⬅️ В Администрацию", "owner:admins"))
+    return builder.as_markup()
+
+
+async def _render_owner_stats_menu(message: Message) -> None:
+    await message.answer(
+        "📊 Статистика команды\nВыберите период:",
+        reply_markup=_owner_stats_keyboard(),
+    )
+
+
+async def _render_owner_stats_report(
+    callback: CallbackQuery, conn: Any, period: str
+) -> None:
+    if period not in OWNER_STATS_PERIOD_LABELS:
+        period = "all_time"
+    # Единственный источник данных: существующий метод за выбранный период.
+    summary = await repo.get_all_admins_summary(conn, period)
+    await _edit_callback(
+        callback,
+        format_owner_stats_report(summary, period),
+        _owner_stats_keyboard(),
+    )
+
+
+@router.message(Command("owner_stats"), IsOwnerFilter())
+async def cmd_owner_stats(message: Message, state: FSMContext | None = None) -> None:
+    """📊 /owner_stats — сводная статистика команды по выбранному периоду."""
+    if state is not None:
+        await state.clear()
+    await _render_owner_stats_menu(message)
+
+
+@router.message(Command("team_norm"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
+async def cmd_team_norm(message: Message, bot: Bot) -> None:
+    """📊 /team_norm — ручной вызов отчёта по недельной норме (всем owner/co-owner)."""
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        await message.answer("⛔ База данных не инициализирована.")
+        return
+    sent = await run_weekly_norm_report(bot, conn=conn, force=True)
+    if not sent:
+        await message.answer(
+            "Не удалось отправить отчёт: нет активных владельцев/совладельцев."
+        )
+
+
+@router.callback_query(F.data.startswith(OWNER_STATS_CALLBACK_PREFIX), IsOwnerFilter())
+async def owner_stats_period_callback(
+    callback: CallbackQuery, state: FSMContext | None = None
+) -> None:
+    if state is not None:
+        await state.clear()
+    if callback.from_user is None or callback.data is None:
+        return
+    period = callback.data.removeprefix(OWNER_STATS_CALLBACK_PREFIX)
+    if period not in OWNER_STATS_PERIOD_LABELS:
+        await _answer_callback(callback, "Неизвестный период.", show_alert=True)
+        return
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        await _answer_callback(callback, "⛔ База данных недоступна", show_alert=True)
+        return
+    if not await repo.try_mark_callback_processed(conn, callback.id):
+        await _answer_callback(callback, "Уже обрабатывается…")
+        return
+    try:
+        await _render_owner_stats_report(callback, conn, period)
+    except Exception:
+        logger.exception("Ошибка сводной статистики команды, period=%s", period)
+        await _answer_callback(callback, "Не удалось получить статистику.", show_alert=True)
 
 
 async def _bind_default_categories(conn: Any, admin: Any, role: str) -> None:

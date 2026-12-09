@@ -29,10 +29,11 @@ from admin_keyboards import (
     tickets_keyboard,
 )
 from chart_style import CHART_CACHE_VERSION, generate_chart_png
-from config import BASE_DIR
+from config import BASE_DIR, settings
 from database import get_conn
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, normalize_tag_for_storage
+from norm_report import build_my_norm
 from owner_handlers import _format_datetime, format_admin_card
 from states import AdminPanelStates
 from utils import _field
@@ -214,6 +215,29 @@ async def cmd_panel_admin(message: Message, state: FSMContext) -> None:
         "◼ Панель администратора\nВыберите раздел:",
         reply_markup=admin_main_keyboard(),
     )
+
+
+@router.message(Command("my_norm"), F.chat.type == ChatType.PRIVATE, IsAdminCommandAllowed())
+async def cmd_my_norm(message: Message) -> None:
+    """📊 /my_norm — личный прогресс по недельной норме сообщений."""
+    if message.from_user is None:
+        return
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        await message.answer("⛔ База данных не инициализирована.")
+        return
+    admin = await repo.get_admin_by_tg_id(conn, message.from_user.id)
+    if admin is None or not _field(admin, "is_active", 1):
+        await message.answer("⛔ Access denied")
+        return
+    stats = await repo.get_admin_stats(conn, int(_field(admin, "id")), "week")
+    text = build_my_norm(
+        stats,
+        _field(admin, "display_tag"),
+        settings.admin_weekly_message_norm,
+    )
+    await message.answer(text[:4096])
 
 
 async def _answer_callback(

@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -21,6 +22,7 @@ from handlers import admin_router, user_router
 from admin_handlers import router as admin_panel_router
 from broadcast_handlers import router as broadcast_router
 from moderation_handlers import router as moderation_router
+from norm_report import run_weekly_norm_report
 from owner_handlers import router as owner_router
 from rp_handlers import router as rp_router
 from summons import summons_worker
@@ -83,6 +85,46 @@ async def daily_archive_task(bot: Bot) -> None:
         await asyncio.sleep(86400)
 
 
+# Москва: UTC+3 весь год (перехода на летнее время нет).
+REPORT_TZ = timezone(timedelta(hours=3))
+WEEKLY_REPORT_HOUR = 20
+WEEKLY_REPORT_SUNDAY = 6  # weekday(): Monday=0 ... Sunday=6
+
+
+def next_weekly_report_run(now: datetime) -> datetime:
+    """Ближайший воскресный 20:00 (Москва) строго в будущем."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=REPORT_TZ)
+    else:
+        now = now.astimezone(REPORT_TZ)
+    candidate = now.replace(
+        hour=WEEKLY_REPORT_HOUR, minute=0, second=0, microsecond=0
+    )
+    days_until_sunday = (WEEKLY_REPORT_SUNDAY - now.weekday()) % 7
+    candidate += timedelta(days=days_until_sunday)
+    if candidate <= now:
+        candidate += timedelta(days=7)
+    return candidate
+
+
+async def weekly_norm_task(bot: Bot) -> None:
+    """Раз в воскресенье в 20:00 (Москва) отправляет отчёт по норме.
+
+    Задача живёт до остановки бота: любая ошибка внутри отчёта не должна
+    убивать цикл, следующий запуск — на следующей неделе.
+    """
+    while True:
+        now = datetime.now(REPORT_TZ)
+        target = next_weekly_report_run(now)
+        try:
+            await asyncio.sleep((target - now).total_seconds())
+            await run_weekly_norm_report(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[NORM] weekly report task failed")
+
+
 async def run_init_db() -> None:
     """Только проверяет/создаёт схему БД и завершается (режим Модуля 1)."""
     conn = await init_db()
@@ -105,6 +147,7 @@ async def run_bot() -> None:
         dispatcher = build_dispatcher()
         worker_task = asyncio.create_task(summons_worker(bot))
         archive_task = asyncio.create_task(daily_archive_task(bot))
+        norm_task = asyncio.create_task(weekly_norm_task(bot))
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             logger.info("Бот запущен, начинаю polling…")
@@ -115,7 +158,10 @@ async def run_bot() -> None:
         finally:
             worker_task.cancel()
             archive_task.cancel()
-            await asyncio.gather(worker_task, archive_task, return_exceptions=True)
+            norm_task.cancel()
+            await asyncio.gather(
+                worker_task, archive_task, norm_task, return_exceptions=True
+            )
             await bot.session.close()
     finally:
         await close_db()
