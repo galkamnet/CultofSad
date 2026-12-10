@@ -22,6 +22,8 @@ import repositories as repo
 from handlers import admin_router, user_router
 from admin_handlers import router as admin_panel_router
 from broadcast_handlers import router as broadcast_router
+from health_handlers import router as health_router
+from health_monitor import get_health_monitor
 from inactive_tickets import inactive_tickets_task
 from inactive_tickets import router as inactive_router
 from moderation_handlers import router as moderation_router
@@ -60,6 +62,7 @@ def build_dispatcher() -> Dispatcher:
         summons_router,
         admin_panel_router,
         broadcast_router,
+        health_router,
         rp_router,
         moderation_router,
         admin_router,
@@ -241,12 +244,29 @@ async def run_bot() -> None:
         await refresh_trigger_cache(conn)
         bot = Bot(settings.bot_token)
         dispatcher = build_dispatcher()
-        worker_task = asyncio.create_task(summons_worker(bot))
-        archive_task = asyncio.create_task(daily_archive_task(bot))
-        norm_task = asyncio.create_task(weekly_norm_task(bot))
-        rest_task = asyncio.create_task(rest_registry_task(bot))
-        inactive_task = asyncio.create_task(inactive_tickets_task(bot))
-        shadow_bg_task = asyncio.create_task(shadow_task(bot))
+        monitor = get_health_monitor()
+        monitor.set_bot(bot)
+        worker_task = monitor.register_task(
+            "summons", summons_worker(bot), tick_interval=30.0
+        )
+        archive_task = monitor.register_task(
+            "archive", daily_archive_task(bot), tick_interval=3600.0
+        )
+        norm_task = monitor.register_task(
+            "norm", weekly_norm_task(bot), tick_interval=3600.0
+        )
+        rest_task = monitor.register_task(
+            "rest", rest_registry_task(bot), tick_interval=60.0
+        )
+        inactive_task = monitor.register_task(
+            "inactive", inactive_tickets_task(bot), tick_interval=900.0
+        )
+        shadow_bg_task = monitor.register_task(
+            "shadow", shadow_task(bot), tick_interval=10.0
+        )
+        health_monitor_task = asyncio.create_task(
+            monitor.run_periodic(bot, interval=300.0)
+        )
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             logger.info("Бот запущен, начинаю polling…")
@@ -261,6 +281,7 @@ async def run_bot() -> None:
             rest_task.cancel()
             inactive_task.cancel()
             shadow_bg_task.cancel()
+            health_monitor_task.cancel()
             await asyncio.gather(
                 worker_task,
                 archive_task,
@@ -268,6 +289,7 @@ async def run_bot() -> None:
                 rest_task,
                 inactive_task,
                 shadow_bg_task,
+                health_monitor_task,
                 return_exceptions=True,
             )
             await bot.session.close()

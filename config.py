@@ -50,6 +50,10 @@ SPAM_BLOCK_DURATION_MINUTES = 60
 DEFAULT_INACTIVE_TICKET_DAYS = 5
 DEFAULT_INACTIVE_TICKET_GRACE_HOURS = 72
 
+# Мониторинг здоровья: порог размера БД для авто-алерта и кулдаун повторных алертов.
+DEFAULT_HEALTH_DB_MAX_MB = 1000
+DEFAULT_HEALTH_ALERT_COOLDOWN_MINUTES = 60
+
 
 class Settings(BaseModel):
     """Валидированные настройки бота."""
@@ -103,6 +107,14 @@ class Settings(BaseModel):
     inactive_ticket_grace_hours: int = Field(
         default=DEFAULT_INACTIVE_TICKET_GRACE_HOURS,
         description="Ожидание реакции владельцев до автозакрытия, часы (INACTIVE_TICKET_GRACE_HOURS)",
+    )
+    health_db_max_mb: int = Field(
+        default=DEFAULT_HEALTH_DB_MAX_MB,
+        description="Порог размера bot.db + WAL + SHM для авто-алерта, МБ (HEALTH_DB_MAX_MB)",
+    )
+    health_alert_cooldown_minutes: int = Field(
+        default=DEFAULT_HEALTH_ALERT_COOLDOWN_MINUTES,
+        description="Кулдаун повторных авто-алертов по одной проблеме, минуты (HEALTH_ALERT_COOLDOWN_MINUTES)",
     )
 
     @field_validator("bot_token")
@@ -227,6 +239,12 @@ def load_settings() -> Settings:
         ),
         inactive_ticket_grace_hours=_spam_counter_from_env(
             "INACTIVE_TICKET_GRACE_HOURS", DEFAULT_INACTIVE_TICKET_GRACE_HOURS
+        ),
+        health_db_max_mb=_spam_counter_from_env(
+            "HEALTH_DB_MAX_MB", DEFAULT_HEALTH_DB_MAX_MB
+        ),
+        health_alert_cooldown_minutes=_spam_counter_from_env(
+            "HEALTH_ALERT_COOLDOWN_MINUTES", DEFAULT_HEALTH_ALERT_COOLDOWN_MINUTES
         ),
     )
 
