@@ -6,32 +6,41 @@
 
 from __future__ import annotations
 
+import html
 import json
+import re
 import secrets
 import sqlite3
 import string
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
+from config import OWNER_TIMEZONE, settings
+from db_lock import db_lock
 from models import normalize_tag_for_storage, normalize_tag_key
+from utils import _field
 
 _PUBLIC_REF_ALPHABET = string.ascii_letters + string.digits
 
 
 async def _fetchone(conn: aiosqlite.Connection, query: str, *params: Any) -> Any:
     """Выполняет запрос и возвращает первую строку (или None), коммитит запись."""
-    cursor = await conn.execute(query, params)
-    row = await cursor.fetchone()
-    await conn.commit()
-    return row
+    async with db_lock():
+        cursor = await conn.execute(query, params)
+        row = await cursor.fetchone()
+        await conn.commit()
+        return row
 
 
 async def _fetchall(conn: aiosqlite.Connection, query: str, *params: Any) -> list[Any]:
     """Выполняет запрос и возвращает все строки."""
-    cursor = await conn.execute(query, params)
-    return await cursor.fetchall()
+    async with db_lock():
+        cursor = await conn.execute(query, params)
+        return await cursor.fetchall()
 
 
 async def _fetchval(conn: aiosqlite.Connection, query: str, *params: Any) -> Any:
@@ -42,8 +51,9 @@ async def _fetchval(conn: aiosqlite.Connection, query: str, *params: Any) -> Any
 
 async def _execute(conn: aiosqlite.Connection, query: str, *params: Any) -> None:
     """Выполняет запись без возвращаемой строки и коммитит её."""
-    await conn.execute(query, params)
-    await conn.commit()
+    async with db_lock():
+        await conn.execute(query, params)
+        await conn.commit()
 
 
 def make_public_ref() -> str:
@@ -1968,23 +1978,24 @@ async def archive_old_tickets(conn: aiosqlite.Connection, days: int) -> int:
     where_sql = "status = 'closed' AND closed_at IS NOT NULL AND closed_at < ?"
 
     await conn.commit()
-    await conn.execute("PRAGMA foreign_keys = OFF")
-    try:
-        await conn.execute("BEGIN IMMEDIATE")
-        cursor = await conn.execute(
-            f"INSERT INTO tickets_archive ({columns_sql}, archived_at) "
-            f"SELECT {columns_sql}, CURRENT_TIMESTAMP FROM tickets WHERE {where_sql}",
-            (cutoff,),
-        )
-        moved = int(cursor.rowcount or 0)
-        await conn.execute(f"DELETE FROM tickets WHERE {where_sql}", (cutoff,))
-        await conn.commit()
-        return moved
-    except BaseException:
-        await conn.rollback()
-        raise
-    finally:
-        await conn.execute("PRAGMA foreign_keys = ON")
+    async with db_lock():
+        await conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cursor = await conn.execute(
+                f"INSERT INTO tickets_archive ({columns_sql}, archived_at) "
+                f"SELECT {columns_sql}, CURRENT_TIMESTAMP FROM tickets WHERE {where_sql}",
+                (cutoff,),
+            )
+            moved = int(cursor.rowcount or 0)
+            await conn.execute(f"DELETE FROM tickets WHERE {where_sql}", (cutoff,))
+            await conn.commit()
+            return moved
+        except BaseException:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.execute("PRAGMA foreign_keys = ON")
 
 
 async def create_mention_trigger(
@@ -2172,6 +2183,276 @@ async def close_ticket(conn: aiosqlite.Connection, ticket_id: int) -> aiosqlite.
             closed_at = CURRENT_TIMESTAMP
         WHERE id = ? AND status <> 'closed'
         RETURNING *
+        """,
+        ticket_id,
+    )
+
+
+async def close_ticket_with_reason(
+    conn: aiosqlite.Connection, ticket_id: int, reason: str | None
+) -> aiosqlite.Row | None:
+    """Закрывает тикет, сохраняя причину закрытия (история messages не удаляется)."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE tickets
+        SET status = 'closed',
+            closed_at = CURRENT_TIMESTAMP,
+            closed_reason = ?
+        WHERE id = ? AND status <> 'closed'
+        RETURNING *
+        """,
+        reason,
+        ticket_id,
+    )
+
+
+# --- Неактивные тикеты: запросы владельцам и авто-закрытие ---
+
+
+def unix_ts_to_db_text(timestamp: int) -> str:
+    """Unix UTC -> 'YYYY-MM-DD HH:MM:SS' (формат DATETIME в SQLite)."""
+    return datetime.fromtimestamp(int(timestamp), timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+async def list_active_owner_tg_ids(conn: aiosqlite.Connection) -> list[int]:
+    """Telegram ID активных владельцев и совладельцев (без env-дополнения)."""
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT tg_user_id
+        FROM admins
+        WHERE role IN ('owner', 'co_owner')
+          AND COALESCE(is_active, 1) != 0
+        ORDER BY tg_user_id ASC
+        """,
+    )
+    return [int(row["tg_user_id"]) for row in rows]
+
+
+async def fetch_inactive_tickets_for_prompt(
+    conn: aiosqlite.Connection, now_ts: int, days: int
+) -> list[aiosqlite.Row]:
+    """Тикеты, где последним ответил админ >= N дней назад, а пользователь молчит."""
+    cutoff_text = unix_ts_to_db_text(int(now_ts) - int(days) * 86400)
+    return await _fetchall(
+        conn,
+        """
+        SELECT
+            t.*,
+            u.tg_user_id AS user_tg_id,
+            c.name AS category_name,
+            c.slug AS category_slug,
+            a.display_tag AS assigned_admin_tag,
+            last_msg.created_at AS last_message_at,
+            last_msg.sender_type AS last_sender_type
+        FROM tickets AS t
+        JOIN users AS u ON u.id = t.user_id
+        JOIN categories AS c ON c.id = t.category_id
+        LEFT JOIN admins AS a ON a.id = t.assigned_admin_id
+        JOIN messages AS last_msg ON last_msg.id = (
+            SELECT m2.id
+            FROM messages AS m2
+            WHERE m2.ticket_id = t.id
+              AND m2.sender_type IN ('user', 'admin')
+              AND COALESCE(m2.is_deleted, 0) = 0
+            ORDER BY m2.created_at DESC, m2.id DESC
+            LIMIT 1
+        )
+        WHERE t.status <> 'closed'
+          AND last_msg.sender_type = 'admin'
+          AND last_msg.created_at <= ?
+          AND t.inactive_prompt_sent_at IS NULL
+          AND (t.inactive_snoozed_until IS NULL OR t.inactive_snoozed_until <= ?)
+        ORDER BY t.id ASC
+        """,
+        cutoff_text,
+        int(now_ts),
+    )
+
+
+async def fetch_inactive_tickets_due_for_close(
+    conn: aiosqlite.Connection, now_ts: int, grace_hours: int
+) -> list[aiosqlite.Row]:
+    """Тикеты, у которых истёк срок ожидания реакции владельцев."""
+    deadline = int(now_ts) - int(grace_hours) * 3600
+    return await _fetchall(
+        conn,
+        """
+        SELECT
+            t.*,
+            u.tg_user_id AS user_tg_id,
+            c.name AS category_name,
+            c.slug AS category_slug,
+            a.display_tag AS assigned_admin_tag
+        FROM tickets AS t
+        JOIN users AS u ON u.id = t.user_id
+        JOIN categories AS c ON c.id = t.category_id
+        LEFT JOIN admins AS a ON a.id = t.assigned_admin_id
+        WHERE t.status <> 'closed'
+          AND t.inactive_prompt_sent_at IS NOT NULL
+          AND t.inactive_prompt_sent_at <= ?
+        ORDER BY t.id ASC
+        """,
+        deadline,
+    )
+
+
+async def has_user_message_after(
+    conn: aiosqlite.Connection, ticket_id: int, since_ts: int
+) -> bool:
+    """True, если пользователь писал в тикет после указанного unix-времени."""
+    value = await _fetchval(
+        conn,
+        """
+        SELECT 1
+        FROM messages
+        WHERE ticket_id = ?
+          AND sender_type = 'user'
+          AND COALESCE(is_deleted, 0) = 0
+          AND created_at > ?
+        LIMIT 1
+        """,
+        ticket_id,
+        unix_ts_to_db_text(since_ts),
+    )
+    return value is not None
+
+
+async def has_admin_message_after(
+    conn: aiosqlite.Connection, ticket_id: int, since_ts: int
+) -> bool:
+    """True, если администратор писал в тикет после указанного unix-времени."""
+    value = await _fetchval(
+        conn,
+        """
+        SELECT 1
+        FROM messages
+        WHERE ticket_id = ?
+          AND sender_type = 'admin'
+          AND COALESCE(is_deleted, 0) = 0
+          AND created_at > ?
+        LIMIT 1
+        """,
+        ticket_id,
+        unix_ts_to_db_text(since_ts),
+    )
+    return value is not None
+
+
+async def mark_inactive_prompt_sent(
+    conn: aiosqlite.Connection, ticket_id: int, sent_at: int
+) -> None:
+    """Фиксирует отправку запроса владельцам по неактивному тикету."""
+    await _execute(
+        conn,
+        "UPDATE tickets SET inactive_prompt_sent_at = ? WHERE id = ?",
+        int(sent_at),
+        ticket_id,
+    )
+
+
+async def snooze_inactive_ticket(
+    conn: aiosqlite.Connection, ticket_id: int, until_ts: int
+) -> None:
+    """Откладывает повторную проверку неактивности до указанного unix-времени."""
+    await _execute(
+        conn,
+        """
+        UPDATE tickets
+        SET inactive_prompt_sent_at = NULL,
+            inactive_snoozed_until = ?
+        WHERE id = ?
+        """,
+        int(until_ts),
+        ticket_id,
+    )
+
+
+async def reset_inactive_prompt(conn: aiosqlite.Connection, ticket_id: int) -> None:
+    """Сбрасывает ожидание ответа владельцев, оставляя snooze как есть."""
+    await _execute(
+        conn,
+        "UPDATE tickets SET inactive_prompt_sent_at = NULL WHERE id = ?",
+        ticket_id,
+    )
+
+
+async def clear_inactive_state(conn: aiosqlite.Connection, ticket_id: int) -> None:
+    """Полностью очищает состояние неактивности тикета."""
+    await _execute(
+        conn,
+        """
+        UPDATE tickets
+        SET inactive_prompt_sent_at = NULL,
+            inactive_snoozed_until = NULL
+        WHERE id = ?
+        """,
+        ticket_id,
+    )
+
+
+async def add_inactive_prompt_message(
+    conn: aiosqlite.Connection, *, ticket_id: int, chat_id: int, message_id: int
+) -> None:
+    """Запоминает сообщение с кнопками, отправленное владельцу."""
+    await _execute(
+        conn,
+        """
+        INSERT INTO inactive_ticket_prompts (ticket_id, chat_id, message_id, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (ticket_id, chat_id) DO UPDATE SET
+            message_id = excluded.message_id,
+            created_at = excluded.created_at
+        """,
+        ticket_id,
+        int(chat_id),
+        int(message_id),
+        int(time.time()),
+    )
+
+
+async def list_inactive_prompt_messages(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> list[aiosqlite.Row]:
+    """Все сообщения с кнопками по тикету (для синхронного редактирования)."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT ticket_id, chat_id, message_id
+        FROM inactive_ticket_prompts
+        WHERE ticket_id = ?
+        ORDER BY chat_id ASC
+        """,
+        ticket_id,
+    )
+
+
+async def clear_inactive_prompt_messages(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> None:
+    """Удаляет сохранённые ссылки на сообщения с кнопками."""
+    await _execute(
+        conn,
+        "DELETE FROM inactive_ticket_prompts WHERE ticket_id = ?",
+        ticket_id,
+    )
+
+
+async def get_ticket_card_message(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> aiosqlite.Row | None:
+    """Возвращает самое первое сообщение группы по тикету (карточку)."""
+    return await _fetchone(
+        conn,
+        """
+        SELECT tg_group_chat_id, tg_group_message_id
+        FROM group_message_mapping
+        WHERE ticket_id = ?
+        ORDER BY id ASC
+        LIMIT 1
         """,
         ticket_id,
     )
@@ -2560,3 +2841,786 @@ async def log_moderation_action(
         reason or None,
     )
     return int(value or 0)
+
+
+# ---------------------------------------------------------------------------
+# Реестр отдыхающих (Rest Registry)
+# ---------------------------------------------------------------------------
+
+REST_ACTIVE_ROLES = ("owner", "co_owner", "admin")
+REST_PANEL_ROLES = ("owner", "co_owner")
+REST_MAX_ATTEMPTS = 5
+REST_REASON_MAX_LENGTH = 200
+REST_NAME_MAX_LENGTH = 64
+REST_LIST_REASON_MAX_LENGTH = 100
+REST_TERM_MAX_ATTEMPTS = 3
+REST_FSM_TIMEOUT_SECONDS = 5 * 60
+REST_PAGE_SIZE = 5
+REST_PAGE_SIZE_MAX = 10
+REST_TEXT_SOFT_LIMIT = 3500
+REST_TEXT_HARD_LIMIT = 4096
+REST_DUE_BATCH = 15
+REST_RETENTION_NOTIFIED_SECONDS = 24 * 60 * 60
+REST_RETENTION_FAILED_SECONDS = 7 * 24 * 60 * 60
+
+_REST_MONTHS = {
+    "январю": 1,
+    "января": 1,
+    "январь": 1,
+    "февралю": 2,
+    "февраля": 2,
+    "февраль": 2,
+    "марту": 3,
+    "марта": 3,
+    "март": 3,
+    "апрелю": 4,
+    "апреля": 4,
+    "апрель": 4,
+    "маю": 5,
+    "мая": 5,
+    "май": 5,
+    "июню": 6,
+    "июня": 6,
+    "июнь": 6,
+    "июли": 7,
+    "июля": 7,
+    "июль": 7,
+    "августу": 8,
+    "августа": 8,
+    "август": 8,
+    "сентябрю": 9,
+    "сентября": 9,
+    "сентябрь": 9,
+    "октябрю": 10,
+    "октября": 10,
+    "октябрь": 10,
+    "ноябрю": 11,
+    "ноября": 11,
+    "ноябрь": 11,
+    "декабрю": 12,
+    "декабря": 12,
+    "декабрь": 12,
+}
+
+_REST_RELATIVE_RE = re.compile(
+    r"^(?:через\s+)?(\d+)\s*(час|часа|часов|день|дня|дней|сутки|суток)$",
+    re.IGNORECASE,
+)
+_REST_TOMORROW_RE = re.compile(
+    r"^(завтра|послезавтра)(?:\s+(?:в\s+)?(\d{1,2}):(\d{2}))?$",
+    re.IGNORECASE,
+)
+_REST_DATETIME_DMY_RE = re.compile(
+    r"^(\d{1,2})[.,](\d{1,2}),?\s+(?:в\s+)?(\d{1,2}):(\d{2})$"
+)
+_REST_DATE_DMY_RE = re.compile(r"^(\d{1,2})[.,](\d{1,2})$")
+_REST_DATETIME_DMON_RE = re.compile(
+    r"^(\d{1,2})\s+([а-яё]+)\s+(?:в\s+)?(\d{1,2}):(\d{2})$"
+)
+_REST_DATE_DMON_RE = re.compile(r"^(\d{1,2})\s+([а-яё]+)$")
+
+
+def _rest_msk_tz():
+    """Возвращает tzinfo для Europe/Moscow (фикс. UTC+3, как у Москвы)."""
+    try:
+        return ZoneInfo(OWNER_TIMEZONE)
+    except Exception:  # pragma: no cover - только если нет tzdata в системе
+        return timezone(timedelta(hours=3))
+
+
+def _rest_escape(value: Any) -> str:
+    """HTML-экранирование для Telegram parse_mode=HTML."""
+    return html.escape(str(value or ""), quote=False)
+
+
+def _rest_truncate(value: Any, limit: int) -> str:
+    """Обрезает текст до limit символов (до экранирования) и добавляет «…»."""
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…"
+
+
+async def _rest_plain_admin_name(
+    conn: aiosqlite.Connection, tg_user_id: int, cached_name: Any = None
+) -> str:
+    """Человеческое имя без HTML-экранирования: @username или #тег."""
+    admin = await get_admin_by_tg_id(conn, int(tg_user_id))
+    if admin is not None:
+        username = _field(admin, "telegram_username")
+        if username and str(username).strip():
+            return "@" + str(username).strip().lstrip("@")
+        tag = _field(admin, "display_tag")
+        return "#" + str(tag or "").strip().lstrip("#")
+    cached = str(cached_name or "").strip()
+    return cached or "Админ"
+
+
+async def format_rest_admin_name(
+    conn: aiosqlite.Connection, tg_user_id: int, cached_name: Any = None
+) -> str:
+    """Имя для реестра: актуальный username/тег из admins, фолбэк на кэш.
+
+    Обрезка до 64 символов и HTML-экранирование выполняются до вывода.
+    """
+    raw = await _rest_plain_admin_name(conn, tg_user_id, cached_name)
+    if raw.startswith("@"):
+        raw = "@" + raw[1:][:REST_NAME_MAX_LENGTH]
+    elif raw.startswith("#"):
+        raw = "#" + raw[1:][:REST_NAME_MAX_LENGTH]
+    else:
+        raw = raw[:REST_NAME_MAX_LENGTH]
+    return _rest_escape(raw)
+
+
+def format_rest_time_of_day(timestamp: int | None) -> str:
+    """ЧЧ:ММ в Europe/Moscow для текста пользователя."""
+    if not timestamp:
+        return "—"
+    moment = datetime.fromtimestamp(int(timestamp), tz=timezone.utc).astimezone(_rest_msk_tz())
+    return moment.strftime("%H:%M")
+
+
+def format_rest_msk(timestamp: int | None) -> str:
+    """ДД.ММ ЧЧ:ММ в Europe/Moscow."""
+    if not timestamp:
+        return "—"
+    moment = datetime.fromtimestamp(int(timestamp), tz=timezone.utc).astimezone(_rest_msk_tz())
+    return moment.strftime("%d.%m %H:%M")
+
+
+def format_rest_reason_preview(reason: Any) -> str:
+    """Причина для списка: обрезка до 100 символов (до экранирования) с «…»."""
+    return _rest_escape(_rest_truncate(reason, REST_LIST_REASON_MAX_LENGTH))
+
+
+def format_rest_reason_text(reason: Any) -> str:
+    """Причина для уведомления (HTML-экранированная, без обрезки до 100)."""
+    return _rest_escape(reason)
+
+
+def format_rest_full_reason(reason: Any) -> str:
+    """Полная причина (до 200 символов) для редактирования."""
+    return _rest_escape(_rest_truncate(reason, REST_REASON_MAX_LENGTH))
+
+
+def format_rest_error_preview(error: Any) -> str:
+    """Текст ошибки доставки: обрезка до 100 символов с «…»."""
+    return _rest_escape(_rest_truncate(error, REST_LIST_REASON_MAX_LENGTH))
+
+
+def parse_rest_return_at(
+    text: str,
+    *,
+    now: int | None = None,
+    allow_past: bool = False,
+) -> int:
+    """Парсит срок возврата и возвращает unix-время в UTC.
+
+    Поддерживает относительные сроки («2 часа», «3 дня», «1 сутки»),
+    «завтра»/«послезавтра» (по умолчанию 18:00 MSK) и явные даты/время
+    в MSK («завтра 10:00», «12.12 18:00», «12 декабря 18:00»).
+
+    Raises:
+        ValueError: пользовательская ошибка ввода (включая 0 и прошедшую дату).
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("Введите срок возврата")
+    current = int(now if now is not None else time.time())
+    normalized = raw.lower()
+    msk = _rest_msk_tz()
+    now_msk = datetime.fromtimestamp(current, tz=timezone.utc).astimezone(msk)
+
+    def to_ts(moment: datetime) -> int:
+        return int(moment.timestamp())
+
+    def check_future(timestamp: int) -> int:
+        if not allow_past and timestamp <= current:
+            raise ValueError("Дата уже прошла. Укажите будущий срок.")
+        return timestamp
+
+    relative = _REST_RELATIVE_RE.match(normalized)
+    if relative:
+        amount = int(relative.group(1))
+        if amount <= 0:
+            raise ValueError("Укажите положительное значение")
+        unit = relative.group(2)
+        seconds = {
+            "час": 3600,
+            "часа": 3600,
+            "часов": 3600,
+            "день": 86400,
+            "дня": 86400,
+            "дней": 86400,
+            "сутки": 86400,
+            "суток": 86400,
+        }[unit]
+        return current + amount * seconds
+
+    tomorrow = _REST_TOMORROW_RE.match(normalized)
+    if tomorrow:
+        day_offset = 1 if tomorrow.group(1) == "завтра" else 2
+        hour = int(tomorrow.group(2) or 18)
+        minute = int(tomorrow.group(3) or 0)
+        target_date = now_msk.date() + timedelta(days=day_offset)
+        moment = datetime.combine(target_date, datetime.min.time().replace(hour=hour, minute=minute), tzinfo=msk)
+        return check_future(to_ts(moment))
+
+    dmy_time = _REST_DATETIME_DMY_RE.match(normalized)
+    if dmy_time:
+        day, month, hour, minute = (int(part) for part in dmy_time.groups())
+        try:
+            moment = datetime(now_msk.year, month, day, hour, minute, tzinfo=msk)
+        except ValueError as exc:
+            raise ValueError("Некорректная дата или время") from exc
+        return check_future(to_ts(moment))
+
+    dmy_date = _REST_DATE_DMY_RE.match(normalized)
+    if dmy_date:
+        day, month = (int(part) for part in dmy_date.groups())
+        try:
+            moment = datetime(now_msk.year, month, day, 18, 0, tzinfo=msk)
+        except ValueError as exc:
+            raise ValueError("Некорректная дата") from exc
+        return check_future(to_ts(moment))
+
+    dmon_time = _REST_DATETIME_DMON_RE.match(normalized)
+    if dmon_time:
+        day = int(dmon_time.group(1))
+        month = _REST_MONTHS.get(dmon_time.group(2))
+        hour = int(dmon_time.group(3))
+        minute = int(dmon_time.group(4))
+        if month is None:
+            raise ValueError("Неизвестный месяц в дате")
+        try:
+            moment = datetime(now_msk.year, month, day, hour, minute, tzinfo=msk)
+        except ValueError as exc:
+            raise ValueError("Некорректная дата или время") from exc
+        return check_future(to_ts(moment))
+
+    dmon_date = _REST_DATE_DMON_RE.match(normalized)
+    if dmon_date:
+        day = int(dmon_date.group(1))
+        month = _REST_MONTHS.get(dmon_date.group(2))
+        if month is None:
+            raise ValueError("Неизвестный месяц в дате")
+        try:
+            moment = datetime(now_msk.year, month, day, 18, 0, tzinfo=msk)
+        except ValueError as exc:
+            raise ValueError("Некорректная дата") from exc
+        return check_future(to_ts(moment))
+
+    raise ValueError("Не понял срок. Примеры: «2 часа», «завтра 18:00», «12.12 18:00»")
+
+
+async def can_access_rest_registry(conn: aiosqlite.Connection, tg_user_id: int) -> bool:
+    """Реестр видят активные owner/co_owner из БД и все OWNER_IDS из env."""
+    admin = await get_admin_by_tg_id(conn, int(tg_user_id))
+    if admin is not None:
+        if _field(admin, "role") in REST_PANEL_ROLES and _field(admin, "is_active", 1):
+            return True
+    return int(tg_user_id) in settings.owner_ids
+
+
+async def list_rest_active_admins(
+    conn: aiosqlite.Connection, limit: int | None = None, offset: int = 0
+) -> list[Any]:
+    """Активные админы для выбора в реестре (все роли, is_active = 1)."""
+    query = """
+        SELECT id, tg_user_id, display_tag, telegram_username, role
+        FROM admins
+        WHERE is_active = 1 AND role IN ('owner', 'co_owner', 'admin')
+        ORDER BY display_tag COLLATE NOCASE ASC, tg_user_id ASC
+    """
+    params: list[Any] = []
+    if limit is None:
+        # SQLite не допускает OFFSET без LIMIT; -1 означает «без ограничения».
+        query += " LIMIT -1 OFFSET ?"
+        params.append(int(offset))
+    else:
+        query += " LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+    return await _fetchall(conn, query, *params)
+
+
+async def get_rest_record(conn: aiosqlite.Connection, record_id: int) -> Any | None:
+    """Запись реестра по id."""
+    return await _fetchone(conn, "SELECT * FROM rest_registry WHERE id = ?", int(record_id))
+
+
+async def get_rest_by_admin(conn: aiosqlite.Connection, tg_user_id: int) -> Any | None:
+    """Активная (недоставленная) запись админа, если есть."""
+    return await _fetchone(
+        conn,
+        """
+        SELECT * FROM rest_registry
+        WHERE admin_id = ? AND notified = 0
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        int(tg_user_id),
+    )
+
+
+async def count_rest_resting(conn: aiosqlite.Connection) -> int:
+    """Y: активные записи отдыха с не менее чем 5 попытками не считаются."""
+    return int(
+        await _fetchval(
+            conn,
+            """
+            SELECT COUNT(*) FROM rest_registry r
+            WHERE r.notified = 0 AND r.attempts < 5
+              AND EXISTS (
+                  SELECT 1 FROM admins a
+                  WHERE a.tg_user_id = r.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin')
+              )
+            """,
+        )
+        or 0
+    )
+
+
+async def count_rest_failed(conn: aiosqlite.Connection) -> int:
+    """Z: записи с исчерпанными попытками доставки."""
+    return int(
+        await _fetchval(
+            conn,
+            """
+            SELECT COUNT(*) FROM rest_registry r
+            WHERE r.notified = 0 AND r.attempts >= 5
+              AND EXISTS (
+                  SELECT 1 FROM admins a
+                  WHERE a.tg_user_id = r.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin')
+              )
+            """,
+        )
+        or 0
+    )
+
+
+async def count_active_admins(conn: aiosqlite.Connection) -> int:
+    """Все активные админы (owner/co_owner/admin), для баланса X."""
+    return int(
+        await _fetchval(
+            conn,
+            """
+            SELECT COUNT(*) FROM admins
+            WHERE is_active = 1 AND role IN ('owner', 'co_owner', 'admin')
+            """,
+        )
+        or 0
+    )
+
+
+async def list_rest_active(
+    conn: aiosqlite.Connection, limit: int, offset: int
+) -> list[Any]:
+    """Активные записи отдыха для основного списка (строго attempts < 5)."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT r.* FROM rest_registry r
+        WHERE r.notified = 0
+          AND r.attempts < 5
+          AND EXISTS (SELECT 1 FROM admins a WHERE a.tg_user_id = r.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin'))
+        ORDER BY r.return_at ASC, r.id ASC
+        LIMIT ? OFFSET ?
+        """,
+        int(limit),
+        int(offset),
+    )
+
+
+async def list_rest_failed(
+    conn: aiosqlite.Connection, limit: int, offset: int
+) -> list[Any]:
+    """Записи с ошибкой доставки (attempts >= 5)."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT r.* FROM rest_registry r
+        WHERE r.notified = 0
+          AND r.attempts >= 5
+          AND EXISTS (SELECT 1 FROM admins a WHERE a.tg_user_id = r.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin'))
+        ORDER BY r.return_at ASC, r.id ASC
+        LIMIT ? OFFSET ?
+        """,
+        int(limit),
+        int(offset),
+    )
+
+
+async def get_rest_today_returns(conn: aiosqlite.Connection, now: int) -> list[int]:
+    """Возвраты, которые сегодня по MSK, среди активных записей."""
+    msk = _rest_msk_tz()
+    now_msk = datetime.fromtimestamp(int(now), tz=timezone.utc).astimezone(msk)
+    start_msk = now_msk.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_msk = start_msk + timedelta(days=1)
+    start_utc = int(start_msk.timestamp())
+    end_utc = int(end_msk.timestamp())
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT r.return_at FROM rest_registry r
+        WHERE r.notified = 0 AND r.attempts < 5
+          AND r.return_at >= ? AND r.return_at < ?
+          AND EXISTS (SELECT 1 FROM admins a WHERE a.tg_user_id = r.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin'))
+        ORDER BY r.return_at ASC
+        """,
+        start_utc,
+        end_utc,
+    )
+    return [int(row[0]) for row in rows]
+
+
+async def add_rest_record(
+    conn: aiosqlite.Connection,
+    *,
+    admin_id: int,
+    admin_name: str,
+    reason: str,
+    return_at: int,
+    created_at: int | None = None,
+) -> Any:
+    """Создаёт запись реестра. Дубли активной записи -> sqlite3.IntegrityError."""
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO rest_registry
+            (admin_id, admin_name, reason, return_at, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        RETURNING *
+        """,
+        int(admin_id),
+        str(admin_name),
+        str(reason),
+        int(return_at),
+        int(created_at if created_at is not None else time.time()),
+    )
+
+
+async def edit_rest_record(
+    conn: aiosqlite.Connection,
+    record_id: int,
+    *,
+    reason: str | None = None,
+    return_at: int | None = None,
+) -> Any | None:
+    """Обновляет причина/срок и сбрасывает попытки доставки."""
+    sets = ["attempts = 0", "last_error = NULL"]
+    params: list[Any] = []
+    if reason is not None:
+        sets.append("reason = ?")
+        params.append(str(reason))
+    if return_at is not None:
+        sets.append("return_at = ?")
+        params.append(int(return_at))
+    params.append(int(record_id))
+    return await _fetchone(
+        conn,
+        f"UPDATE rest_registry SET {', '.join(sets)} WHERE id = ? RETURNING *",
+        *params,
+    )
+
+
+async def retry_rest_record(conn: aiosqlite.Connection, record_id: int) -> Any | None:
+    """Возвращает запись в очередь автозадачи: сбрасывает попытки и ошибку."""
+    return await _fetchone(
+        conn,
+        """
+        UPDATE rest_registry
+        SET attempts = 0, last_error = NULL
+        WHERE id = ?
+        RETURNING *
+        """,
+        int(record_id),
+    )
+
+
+async def delete_rest_record(conn: aiosqlite.Connection, record_id: int) -> bool:
+    """Удаляет запись реестра."""
+    cursor = await conn.execute("DELETE FROM rest_registry WHERE id = ?", (int(record_id),))
+    await conn.commit()
+    return cursor.rowcount > 0
+
+
+async def bump_rest_attempt(
+    conn: aiosqlite.Connection, record_id: int, error_text: str
+) -> int:
+    """Инкрементирует попытки и сохраняет ошибку; возвращает новый счётчик."""
+    row = await _fetchone(
+        conn,
+        """
+        UPDATE rest_registry
+        SET attempts = attempts + 1, last_error = ?
+        WHERE id = ?
+        RETURNING attempts
+        """,
+        str(error_text),
+        int(record_id),
+    )
+    return int(row[0]) if row is not None else 0
+
+
+async def mark_rest_notified(conn: aiosqlite.Connection, record_id: int, now: int) -> bool:
+    """Помечает запись доставленной (called после успешной отправки)."""
+    row = await _fetchone(
+        conn,
+        """
+        UPDATE rest_registry
+        SET notified = 1, notified_at = ?, last_error = NULL
+        WHERE id = ?
+        RETURNING id
+        """,
+        int(now),
+        int(record_id),
+    )
+    return row is not None
+
+
+async def delete_rest_inactive_admin_records(conn: aiosqlite.Connection) -> int:
+    """Чистит записи админов, которые стали неактивными (включая ошибки доставки)."""
+    cursor = await conn.execute(
+        """
+        DELETE FROM rest_registry
+        WHERE notified = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM admins a
+              WHERE a.tg_user_id = rest_registry.admin_id AND a.is_active = 1
+          )
+        """
+    )
+    await conn.commit()
+    return cursor.rowcount
+
+
+async def cleanup_old_rest_records(conn: aiosqlite.Connection, now: int) -> int:
+    """Удаляет уведомлённых старше 24 ч и не доставленных старше 7 дней."""
+    cursor = await conn.execute(
+        """
+        DELETE FROM rest_registry
+        WHERE (notified = 1 AND notified_at IS NOT NULL AND notified_at <= ? - 86400)
+           OR (notified = 0 AND attempts >= 5 AND return_at <= ? - 604800)
+        """,
+        (int(now), int(now)),
+    )
+    await conn.commit()
+    return cursor.rowcount
+
+
+async def fetch_due_rest_records(
+    conn: aiosqlite.Connection, now: int, limit: int = REST_DUE_BATCH
+) -> list[Any]:
+    """Записи, по которым настало время уведомить о возврате."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT r.* FROM rest_registry r
+        WHERE r.notified = 0
+          AND r.return_at <= ?
+          AND r.attempts < 5
+          AND EXISTS (
+              SELECT 1 FROM admins a
+              WHERE a.tg_user_id = r.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin')
+          )
+        ORDER BY r.return_at ASC
+        LIMIT ?
+        """,
+        int(now),
+        int(limit),
+    )
+
+
+async def get_rest_recipients(conn: aiosqlite.Connection) -> list[int]:
+    """Активные owner/co_owner из БД ∪ settings.owner_ids (объединение всегда)."""
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT tg_user_id FROM admins
+        WHERE role IN ('owner', 'co_owner') AND is_active = 1
+        """,
+    )
+    recipients = {int(row[0]) for row in rows}
+    recipients.update(int(value) for value in settings.owner_ids)
+    return sorted(recipients)
+
+
+async def mark_overdue_active_as_notified(conn: aiosqlite.Connection, now: int) -> int:
+    """Когда нет получателей: помечает просроченные активные записи (компромисс)."""
+    cursor = await conn.execute(
+        """
+        UPDATE rest_registry
+        SET notified = 1, notified_at = ?
+        WHERE notified = 0
+          AND return_at <= ?
+          AND attempts < 5
+          AND EXISTS (
+              SELECT 1 FROM admins a
+              WHERE a.tg_user_id = rest_registry.admin_id AND a.is_active = 1 AND a.role IN ('owner', 'co_owner', 'admin')
+          )
+        """,
+        (int(now), int(now)),
+    )
+    await conn.commit()
+    return cursor.rowcount
+
+
+# --- Shadow Mode: наблюдатели тикетов ---
+
+
+async def resolve_shadow_ticket(
+    conn: aiosqlite.Connection, ref_or_id: str | int
+) -> Any | None:
+    """Находит тикет по public_ref (с # или без) или числовому id."""
+    raw = str(ref_or_id or "").strip()
+    if not raw:
+        return None
+    candidate = raw.lstrip("#").strip()
+    if not candidate:
+        return None
+    if candidate.isdigit():
+        return await get_ticket_details(conn, int(candidate))
+    ticket = await get_ticket_by_public_ref(conn, candidate)
+    if ticket is None:
+        return None
+    return await get_ticket_details(conn, int(ticket["id"]))
+
+
+async def add_shadow_watcher(
+    conn: aiosqlite.Connection, ticket_id: int, watcher_tg_id: int
+) -> bool:
+    """Добавляет подписку; возвращает True, если запись только что создана."""
+    row = await _fetchone(
+        conn,
+        """
+        INSERT OR IGNORE INTO ticket_shadow_watchers
+            (ticket_id, watcher_tg_id, created_at)
+        VALUES (?, ?, ?)
+        RETURNING id
+        """,
+        int(ticket_id),
+        int(watcher_tg_id),
+        int(time.time()),
+    )
+    return row is not None
+
+
+async def list_shadow_watchers(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> list[int]:
+    """Возвращает Telegram ID наблюдателей тикета в порядке создания."""
+    rows = await _fetchall(
+        conn,
+        """
+        SELECT watcher_tg_id
+        FROM ticket_shadow_watchers
+        WHERE ticket_id = ?
+        ORDER BY id ASC
+        """,
+        int(ticket_id),
+    )
+    return [int(row[0]) for row in rows]
+
+
+async def delete_shadow_watcher(
+    conn: aiosqlite.Connection, ticket_id: int, watcher_tg_id: int
+) -> bool:
+    """Удаляет одну подписку; True, если строка была удалена."""
+    row = await _fetchone(
+        conn,
+        """
+        DELETE FROM ticket_shadow_watchers
+        WHERE ticket_id = ? AND watcher_tg_id = ?
+        RETURNING id
+        """,
+        int(ticket_id),
+        int(watcher_tg_id),
+    )
+    return row is not None
+
+
+async def delete_shadow_watchers_for_ticket(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> int:
+    """Удаляет все подписки тикета и возвращает количество удалённых."""
+    async with db_lock():
+        cursor = await conn.execute(
+            "DELETE FROM ticket_shadow_watchers WHERE ticket_id = ?",
+            (int(ticket_id),),
+        )
+        deleted = int(cursor.rowcount or 0)
+        await conn.commit()
+        return deleted
+
+
+async def delete_all_shadow_watchers_for_watcher(
+    conn: aiosqlite.Connection, watcher_tg_id: int
+) -> int:
+    """Удаляет все подписки наблюдателя и возвращает количество."""
+    async with db_lock():
+        cursor = await conn.execute(
+            "DELETE FROM ticket_shadow_watchers WHERE watcher_tg_id = ?",
+            (int(watcher_tg_id),),
+        )
+        deleted = int(cursor.rowcount or 0)
+        await conn.commit()
+        return deleted
+
+
+async def has_shadow_watchers(
+    conn: aiosqlite.Connection, watcher_tg_id: int
+) -> bool:
+    """Есть ли у пользователя хотя бы одна активная подписка наблюдения."""
+    value = await _fetchval(
+        conn,
+        """
+        SELECT 1
+        FROM ticket_shadow_watchers
+        WHERE watcher_tg_id = ?
+        LIMIT 1
+        """,
+        int(watcher_tg_id),
+    )
+    return value is not None
+
+
+async def get_shadow_ticket_messages(
+    conn: aiosqlite.Connection, ticket_id: int
+) -> list[Any]:
+    """История тикета с тегом админа для подписи в Shadow Mode."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT
+            m.*,
+            a.display_tag AS sender_admin_tag
+        FROM messages AS m
+        LEFT JOIN admins AS a ON a.id = m.sender_admin_id
+        WHERE m.ticket_id = ?
+        ORDER BY m.created_at ASC, m.id ASC
+        """,
+        int(ticket_id),
+    )
+
+
+async def fetch_closed_tickets_with_shadow_watchers(
+    conn: aiosqlite.Connection, limit: int = 100
+) -> list[Any]:
+    """Закрытые тикеты, у которых ещё остались подписки наблюдения."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT
+            t.id,
+            t.public_ref,
+            COUNT(w.id) AS watcher_count
+        FROM tickets AS t
+        JOIN ticket_shadow_watchers AS w ON w.ticket_id = t.id
+        WHERE t.status = 'closed'
+        GROUP BY t.id, t.public_ref
+        ORDER BY t.id ASC
+        LIMIT ?
+        """,
+        int(limit),
+    )

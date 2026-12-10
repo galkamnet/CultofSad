@@ -16,6 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 import repositories as repo
+from shadow_handlers import finalize_shadow_closed_ticket
 from admin_keyboards import (
     ADMIN_TICKETS_PAGE_SIZE,
     STATS_METRIC_LABELS,
@@ -507,6 +508,13 @@ async def admin_panel_callback(callback: CallbackQuery, state: FSMContext, bot: 
                 )
             except Exception:
                 logger.warning("Не удалось записать активность закрытия тикета %s", ticket_id, exc_info=True)
+            try:
+                await finalize_shadow_closed_ticket(bot, conn, ticket_id)
+            except Exception:
+                logger.exception(
+                    "SHADOW: не удалось уведомить наблюдателей о закрытии ticket=%s",
+                    ticket_id,
+                )
             user_tg_id = _field(ticket, "user_tg_id")
             public_ref = _field(ticket, "public_ref")
             try:

@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, Router
@@ -21,10 +22,14 @@ import repositories as repo
 from handlers import admin_router, user_router
 from admin_handlers import router as admin_panel_router
 from broadcast_handlers import router as broadcast_router
+from inactive_tickets import inactive_tickets_task
+from inactive_tickets import router as inactive_router
 from moderation_handlers import router as moderation_router
 from norm_report import run_weekly_norm_report
 from owner_handlers import router as owner_router
+from pin_handlers import router as pin_router
 from rp_handlers import router as rp_router
+from shadow_handlers import router as shadow_router, shadow_task
 from summons import summons_worker
 from summons_handlers import router as summons_router
 from trigger_handlers import TriggerMentionMiddleware, refresh_trigger_cache
@@ -48,7 +53,10 @@ def build_dispatcher() -> Dispatcher:
     """Собирает диспетчер с роутерами бота."""
     dispatcher = Dispatcher(storage=MemoryStorage())
     for router in (
+        pin_router,
         owner_router,
+        shadow_router,
+        inactive_router,
         summons_router,
         admin_panel_router,
         broadcast_router,
@@ -107,6 +115,94 @@ def next_weekly_report_run(now: datetime) -> datetime:
     return candidate
 
 
+async def run_rest_registry_cycle(bot: Bot) -> None:
+    """Одна итерация фоновой задачи реестра отдыхающих (раз в минуту).
+
+    Порядок: чистка неактивных админов -> уведомления -> очистка истории.
+    Отправка и запись в БД разделены: сетевой сбой инкрементирует attempts,
+    сбой БД после успешной отправки не трогает attempts (запись повторится).
+    """
+    conn = get_conn()
+    now = int(time.time())
+    await repo.delete_rest_inactive_admin_records(conn)
+
+    recipients = await repo.get_rest_recipients(conn)
+    if not recipients:
+        logger.warning(
+            "[REST] Нет получателей (активные owner/co_owner и OWNER_IDS): "
+            "просроченные активные записи помечены notified=1 без отправки"
+        )
+        await repo.mark_overdue_active_as_notified(conn, now)
+    else:
+        due_records = await repo.fetch_due_rest_records(
+            conn, now, limit=repo.REST_DUE_BATCH
+        )
+        for row in due_records:
+            record_id = int(row["id"])
+            name = await repo.format_rest_admin_name(
+                conn, int(row["admin_id"]), row["admin_name"]
+            )
+            text = (
+                f"🟢 {name} вернулся из отдыха. "
+                f"Причина: {repo.format_rest_reason_text(row['reason'])}"
+            )
+            delivery_error: str | None = None
+            for chat_id in recipients:
+                try:
+                    await bot.send_message(chat_id, text, parse_mode="HTML")
+                except Exception as exc:
+                    if delivery_error is None:
+                        delivery_error = str(exc) or exc.__class__.__name__
+                    logger.warning(
+                        "[REST] Ошибка отправки записи %s chat %s: %s",
+                        record_id,
+                        chat_id,
+                        exc,
+                    )
+            if delivery_error is not None:
+                try:
+                    attempts = await repo.bump_rest_attempt(
+                        conn, record_id, delivery_error
+                    )
+                except Exception:
+                    # Сбой записи счётчика не должен останавливать цикл:
+                    # запись останется notified=0 и повторится в следующем цикле.
+                    logger.exception(
+                        "[REST] Не удалось увеличить attempts для записи %s",
+                        record_id,
+                    )
+                    continue
+                if attempts >= repo.REST_MAX_ATTEMPTS:
+                    logger.error(
+                        "[REST] Запись %s перешла в ошибки доставки (attempts=%s)",
+                        record_id,
+                        attempts,
+                    )
+            else:
+                try:
+                    await repo.mark_rest_notified(conn, record_id, now)
+                except Exception:
+                    # DB fix failure: attempts/last_error не меняем,
+                    # запись останется notified=0 и повторится в следующем цикле.
+                    logger.exception(
+                        "[REST] DB fix failure для записи %s: attempts не изменены",
+                        record_id,
+                    )
+    await repo.cleanup_old_rest_records(conn, now)
+
+
+async def rest_registry_task(bot: Bot) -> None:
+    """Фоновая задача: проверка реестра раз в минуту."""
+    while True:
+        try:
+            await run_rest_registry_cycle(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[REST] цикл упал")
+        await asyncio.sleep(60)
+
+
 async def weekly_norm_task(bot: Bot) -> None:
     """Раз в воскресенье в 20:00 (Москва) отправляет отчёт по норме.
 
@@ -148,6 +244,9 @@ async def run_bot() -> None:
         worker_task = asyncio.create_task(summons_worker(bot))
         archive_task = asyncio.create_task(daily_archive_task(bot))
         norm_task = asyncio.create_task(weekly_norm_task(bot))
+        rest_task = asyncio.create_task(rest_registry_task(bot))
+        inactive_task = asyncio.create_task(inactive_tickets_task(bot))
+        shadow_bg_task = asyncio.create_task(shadow_task(bot))
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             logger.info("Бот запущен, начинаю polling…")
@@ -159,8 +258,17 @@ async def run_bot() -> None:
             worker_task.cancel()
             archive_task.cancel()
             norm_task.cancel()
+            rest_task.cancel()
+            inactive_task.cancel()
+            shadow_bg_task.cancel()
             await asyncio.gather(
-                worker_task, archive_task, norm_task, return_exceptions=True
+                worker_task,
+                archive_task,
+                norm_task,
+                rest_task,
+                inactive_task,
+                shadow_bg_task,
+                return_exceptions=True,
             )
             await bot.session.close()
     finally:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from pathlib import Path
 
 import aiosqlite
@@ -41,6 +42,31 @@ CREATE TABLE IF NOT EXISTS admins (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 2b. Реестр отдыхающих (admin_id = admins.tg_user_id)
+CREATE TABLE IF NOT EXISTS rest_registry (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id    INTEGER NOT NULL,   -- соответствует admins.tg_user_id
+    admin_name  TEXT    NOT NULL,   -- кэш имени на момент создания
+    reason      TEXT    NOT NULL,
+    return_at   INTEGER NOT NULL,   -- unix seconds, UTC
+    created_at  INTEGER NOT NULL,   -- unix seconds, UTC
+    notified    INTEGER NOT NULL DEFAULT 0,
+    notified_at INTEGER,            -- unix seconds, UTC или NULL
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT
+);
+
+-- 2c. Наблюдатели тикетов (Shadow Mode)
+CREATE TABLE IF NOT EXISTS ticket_shadow_watchers (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id     INTEGER NOT NULL,
+    watcher_tg_id INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    UNIQUE(ticket_id, watcher_tg_id),
+    FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_shadow_ticket ON ticket_shadow_watchers(ticket_id);
+
 -- 3. Категории тикетов
 CREATE TABLE IF NOT EXISTS categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +100,9 @@ CREATE TABLE IF NOT EXISTS tickets (
     assigned_admin_id INTEGER REFERENCES admins(id), -- Кто взял в работу
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     closed_at DATETIME,
-    closed_reason TEXT -- 'closed_by_moderation' при закрытии модерацией (статус остаётся 'closed')
+    closed_reason TEXT, -- 'closed_by_moderation' при закрытии модерацией (статус остаётся 'closed')
+    inactive_prompt_sent_at INTEGER, -- unix UTC: когда владельцам отправлен запрос по неактивности
+    inactive_snoozed_until INTEGER -- unix UTC: до какого момента тикет не проверять повторно
 );
 
 -- 6. Сообщения (История переписки)
@@ -89,7 +117,7 @@ CREATE TABLE IF NOT EXISTS messages (
     tg_chat_id INTEGER NOT NULL,      -- ID чата получателя (юзер или группа)
     tg_message_id INTEGER NOT NULL,   -- ID сообщения в этом чате
 
-    kind TEXT NOT NULL CHECK (kind IN ('text', 'photo', 'video', 'document')),
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'photo', 'video', 'document', 'voice', 'sticker')),
     text TEXT,                       -- Актуальный текст
     caption TEXT,                    -- Подпись к медиа
     media_file_id TEXT,              -- file_id для повторной отправки
@@ -119,6 +147,15 @@ CREATE TABLE IF NOT EXISTS group_message_mapping (
     tg_group_message_id INTEGER NOT NULL,   -- ID сообщения-карточки в группе
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(tg_group_chat_id, tg_group_message_id)
+);
+
+-- 7.1. Запросы владельцам по неактивным тикетам (куда отправлены кнопки)
+CREATE TABLE IF NOT EXISTS inactive_ticket_prompts (
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ticket_id, chat_id)
 );
 
 -- 8. Варны (Админы)
@@ -391,14 +428,17 @@ _ALLOWED_PRAGMA_TABLES = {
     "admin_categories",
     "duty_sessions",
     "group_message_mapping",
-    "messages",
-    "rp_actions",
-    "summons",
-    "summons_recipients",
-    "tickets",
-    "users",
-    "warnings",
-}
+        "inactive_ticket_prompts",
+        "messages",
+        "rp_actions",
+        "rest_registry",
+        "summons",
+        "summons_recipients",
+        "tickets",
+        "ticket_shadow_watchers",
+        "users",
+        "warnings",
+    }
 
 
 async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
@@ -407,6 +447,87 @@ async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
     cursor = await conn.execute(f"PRAGMA table_info({table})")
     rows = await cursor.fetchall()
     return {row[1] for row in rows}
+
+
+async def _migrate_messages_media_types(conn: aiosqlite.Connection) -> None:
+    """Дополняет CHECK messages.kind голосом и стикером, пересоздавая таблицу.
+
+    Старые БД нельзя изменить через ALTER TABLE (CHECK не меняется), поэтому
+    таблица пересоздаётся с сохранением всех колонок, данных и индексов.
+    """
+    cursor = await conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return
+    old_sql = str(row[0] or "")
+    if "'voice'" in old_sql and "'sticker'" in old_sql:
+        return
+
+    old_check = "CHECK (kind IN ('text', 'photo', 'video', 'document'))"
+    if old_check not in old_sql:
+        logger.warning(
+            "SHADOW: пропуск расширения messages.kind, неожиданный schema: %s",
+            old_sql[:300],
+        )
+        return
+
+    new_sql = old_sql.replace(
+        old_check,
+        "CHECK (kind IN ('text', 'photo', 'video', 'document', 'voice', 'sticker'))",
+    )
+    if new_sql == old_sql:
+        return
+
+    cursor = await conn.execute(
+        "SELECT sql FROM sqlite_master "
+        "WHERE type = 'index' AND tbl_name = 'messages' AND sql IS NOT NULL"
+    )
+    index_sqls = [str(r[0]) for r in await cursor.fetchall()]
+
+    cursor = await conn.execute("PRAGMA table_info(messages)")
+    columns = [str(r[1]) for r in await cursor.fetchall()]
+    quoted_columns = ", ".join('"' + c.replace('"', '""') + '"' for c in columns)
+
+    await conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        await conn.execute("BEGIN")
+        messages_new_sql = new_sql.replace(
+            'CREATE TABLE "messages"', 'CREATE TABLE "messages_new"', 1
+        )
+        messages_new_sql = messages_new_sql.replace(
+            "CREATE TABLE messages", "CREATE TABLE messages_new", 1
+        )
+        await conn.execute(messages_new_sql)
+        await conn.execute(
+            f"INSERT INTO messages_new ({quoted_columns}) "
+            f"SELECT {quoted_columns} FROM messages"
+        )
+        await conn.execute("DROP TABLE messages")
+        await conn.execute("ALTER TABLE messages_new RENAME TO messages")
+        for index_sql in index_sqls:
+            await conn.execute(index_sql)
+        cursor = await conn.execute("SELECT MAX(id) FROM messages")
+        row = await cursor.fetchone()
+        max_id = int(row[0]) if row and row[0] is not None else 0
+        await conn.execute(
+            "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('messages', ?)",
+            (max_id,),
+        )
+        await conn.execute("COMMIT")
+        logger.info(
+            "SHADOW: messages.kind расширен до voice/sticker, сохранено сообщений: %s",
+            max_id,
+        )
+    except Exception:
+        try:
+            await conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        await conn.execute("PRAGMA foreign_keys = ON")
 
 
 async def _dedupe_display_tags(conn: aiosqlite.Connection) -> None:
@@ -471,21 +592,131 @@ async def _ensure_tickets_archive_table(conn: aiosqlite.Connection) -> None:
     )
 
 
+async def _migrate_rest_registry(conn: aiosqlite.Connection) -> None:
+    """Аддитивно создаёт rest_registry и добивает недостающие колонки.
+
+    CREATE TABLE IF NOT EXISTS не меняет существующую таблицу, поэтому
+    недостающие колонки достраиваются ALTER TABLE, а уникальный индекс
+    активной записи создаётся после приведения схемы к целевому виду.
+    """
+    columns = await _table_columns(conn, "rest_registry")
+    if not columns:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS rest_registry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id INTEGER NOT NULL,
+                admin_name TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                return_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                notified INTEGER NOT NULL DEFAULT 0,
+                notified_at INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            )
+            """
+        )
+        columns = await _table_columns(conn, "rest_registry")
+    additions = {
+        "admin_id": "INTEGER NOT NULL DEFAULT 0",
+        "admin_name": "TEXT NOT NULL DEFAULT ''",
+        "reason": "TEXT NOT NULL DEFAULT ''",
+        "return_at": "INTEGER NOT NULL DEFAULT 0",
+        "created_at": "INTEGER NOT NULL DEFAULT 0",
+        "notified": "INTEGER NOT NULL DEFAULT 0",
+        "notified_at": "INTEGER",
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "last_error": "TEXT",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            await conn.execute(f"ALTER TABLE rest_registry ADD COLUMN {name} {ddl}")
+    try:
+        await conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_rest_active "
+            "ON rest_registry(admin_id) WHERE notified = 0"
+        )
+    except sqlite3.IntegrityError:
+        logger.warning(
+            "Не удалось создать idx_rest_active: в rest_registry есть дубли активных записей"
+        )
+    await conn.commit()
+
+
+async def _migrate_shadow_watchers(conn: aiosqlite.Connection) -> None:
+    """Аддитивно создаёт ticket_shadow_watchers и добивает недостающие колонки."""
+    columns = await _table_columns(conn, "ticket_shadow_watchers")
+    if not columns:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ticket_shadow_watchers (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id     INTEGER NOT NULL,
+                watcher_tg_id INTEGER NOT NULL,
+                created_at    INTEGER NOT NULL,
+                UNIQUE(ticket_id, watcher_tg_id),
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+            )
+            """
+        )
+        columns = await _table_columns(conn, "ticket_shadow_watchers")
+    additions = {
+        "ticket_id": "INTEGER NOT NULL DEFAULT 0",
+        "watcher_tg_id": "INTEGER NOT NULL DEFAULT 0",
+        "created_at": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            await conn.execute(f"ALTER TABLE ticket_shadow_watchers ADD COLUMN {name} {ddl}")
+    # Устраняем возможные дубли до создания уникального индекса; старые
+    # подписки не теряются, сохраняется самая старая запись по каждой паре.
+    await conn.execute(
+        """
+        DELETE FROM ticket_shadow_watchers
+        WHERE id NOT IN (
+            SELECT MIN(id) FROM ticket_shadow_watchers
+            GROUP BY ticket_id, watcher_tg_id
+        )
+        """
+    )
+    try:
+        await conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_shadow_watcher_unique "
+            "ON ticket_shadow_watchers(ticket_id, watcher_tg_id)"
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shadow_ticket "
+            "ON ticket_shadow_watchers(ticket_id)"
+        )
+    except sqlite3.IntegrityError:
+        logger.warning(
+            "Не удалось создать индексы ticket_shadow_watchers: "
+            "возможны дубли или конфликт ограничений"
+        )
+    await conn.commit()
+
+
 async def run_migrations(conn: aiosqlite.Connection) -> None:
     """Аддитивные миграции существующей БД без пересоздания таблиц.
 
     - admins.is_active / categories.is_active (мягкая деактивация)
     - messages.sender_tag_snapshot (исторический тег отправителя)
-    - уникальный индекс на display_tag после безопасной дедупликации
+        - расширение messages.kind до voice/sticker пересозданием таблицы с
+          сохранением данных, индексов и последовательности id
+        - уникальный индекс на display_tag после безопасной дедупликации
     Старые сообщения не переписываются, кроме одноразового заполнения снимка
     текущим тегом до дедупликации.
     """
+    await _migrate_rest_registry(conn)
+    await _migrate_shadow_watchers(conn)
     if "is_active" not in await _table_columns(conn, "admins"):
         await conn.execute("ALTER TABLE admins ADD COLUMN is_active BOOLEAN DEFAULT 1")
     if "is_active" not in await _table_columns(conn, "categories"):
         await conn.execute("ALTER TABLE categories ADD COLUMN is_active BOOLEAN DEFAULT 1")
     if "sender_tag_snapshot" not in await _table_columns(conn, "messages"):
         await conn.execute("ALTER TABLE messages ADD COLUMN sender_tag_snapshot TEXT")
+    await _migrate_messages_media_types(conn)
     if "telegram_username" not in await _table_columns(conn, "admins"):
         await conn.execute("ALTER TABLE admins ADD COLUMN telegram_username TEXT")
     if "inactive_count" not in await _table_columns(conn, "admins"):
@@ -499,6 +730,25 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
     tickets_columns = await _table_columns(conn, "tickets")
     if tickets_columns and "closed_reason" not in tickets_columns:
         await conn.execute("ALTER TABLE tickets ADD COLUMN closed_reason TEXT")
+    if tickets_columns and "inactive_prompt_sent_at" not in tickets_columns:
+        await conn.execute("ALTER TABLE tickets ADD COLUMN inactive_prompt_sent_at INTEGER")
+    if tickets_columns and "inactive_snoozed_until" not in tickets_columns:
+        await conn.execute("ALTER TABLE tickets ADD COLUMN inactive_snoozed_until INTEGER")
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inactive_ticket_prompts (
+            ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            chat_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (ticket_id, chat_id)
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inactive_prompts_ticket "
+        "ON inactive_ticket_prompts(ticket_id)"
+    )
     await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS admin_mutes (

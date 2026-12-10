@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sqlite3
+import time
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
@@ -23,13 +25,47 @@ from database import get_conn
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, is_valid_display_tag
 from norm_report import run_weekly_norm_report
-from states import MentionTriggerStates, OwnerPanel, OwnerStatsMenu
+from states import MentionTriggerStates, OwnerPanel, OwnerStatsMenu, RestFlow
 from trigger_handlers import refresh_trigger_cache
 from utils import _field
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="owner")
+
+
+class RestTimeoutMiddleware:
+    """Таймаут FSM реестра отдыхающих (5 минут без действий).
+
+    Очищает состояние и уведомляет пользователя, чтобы незавершённый ввод
+    не «висел» в MemoryStorage бесконечно.
+    """
+
+    async def __call__(self, handler, event, data):
+        state = data.get("state")
+        if state is not None:
+            current = await state.get_state()
+            if current and str(current).startswith("RestFlow:"):
+                state_data = await state.get_data()
+                now = int(time.time())
+                updated = int(state_data.get("rest_updated_at") or 0)
+                deadline = state_data.get("rest_deadline")
+                expired = (updated and now - updated > repo.REST_FSM_TIMEOUT_SECONDS) or (
+                    deadline and int(deadline) < now
+                )
+                if expired:
+                    await state.clear()
+                    text = "⏰ Время на ввод истекло. Начните заново."
+                    if isinstance(event, CallbackQuery):
+                        await event.answer(text, show_alert=True)
+                    else:
+                        await event.answer(text)
+                    return None
+                await state.update_data(rest_updated_at=now)
+        return await handler(event, data)
+
+
+router.message.middleware(RestTimeoutMiddleware())
 
 class IsOwnerFilter(BaseFilter):
     """Панель доступна только активным owner/co_owner из БД (env — только bootstrap-сид)."""
@@ -164,6 +200,27 @@ def _button(text: str, callback_data: str) -> InlineKeyboardButton:
 
 def _main_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    builder.row(_button("🛌 Отдыхающие", "rest:list:0"))
+    builder.row(_button("👥 Администрация", "owner:admins"))
+    builder.row(_button("🎭 Роли и права", "owner:roles"))
+    builder.row(_button("🏷 Теги", "owner:tags"))
+    builder.row(_button("📂 Категории", "owner:cats"))
+    builder.row(_button("🔐 Доступы к категориям", "owner:access"))
+    builder.row(_button("📢 Рассылки", "broadcast:start"))
+    builder.row(_button("🔔 Триггеры", "triggers:menu"))
+    builder.row(_button("🛡 Модерация", "owner:moderation"))
+    builder.row(_button("🛡 Безопасность", "owner:security"))
+    builder.row(_button("🔄 Обновить", "owner:menu"))
+    return builder.as_markup()
+
+
+async def _main_keyboard_dynamic(conn: Any) -> InlineKeyboardMarkup:
+    """Главная клавиатура панели; кнопка ошибок доставки — только при Z > 0."""
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("🛌 Отдыхающие", "rest:list:0"))
+    failed = await repo.count_rest_failed(conn)
+    if failed > 0:
+        builder.row(_button(f"⚠️ Не доставлено ({failed})", "rest:failed:0"))
     builder.row(_button("👥 Администрация", "owner:admins"))
     builder.row(_button("🎭 Роли и права", "owner:roles"))
     builder.row(_button("🏷 Теги", "owner:tags"))
@@ -459,7 +516,11 @@ async def cmd_del_admin(message: Message) -> None:
 async def cmd_panel(message: Message, state: FSMContext) -> None:
     """/panel — главное меню inline-панели владельца."""
     await state.clear()
-    await message.answer("◼ Панель владельца\nВыберите раздел:", reply_markup=_main_keyboard())
+    conn = get_conn()
+    await message.answer(
+        await _owner_main_text(conn),
+        reply_markup=await _main_keyboard_dynamic(conn),
+    )
 
 
 async def _edit_callback(
@@ -487,7 +548,12 @@ async def _edit_callback(
 
 
 async def _render_main(callback: CallbackQuery) -> None:
-    await _edit_callback(callback, "◼ Панель владельца\nВыберите раздел:", _main_keyboard())
+    conn = get_conn()
+    await _edit_callback(
+        callback,
+        await _owner_main_text(conn),
+        await _main_keyboard_dynamic(conn),
+    )
 
 
 async def _render_admins(callback: CallbackQuery, conn: Any) -> None:
@@ -1739,4 +1805,1174 @@ async def trigger_tag_input(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"Тег «{tag}» принят. Выберите админа:",
         reply_markup=_trigger_admins_keyboard(admins),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Реестр отдыхающих (Rest Registry)
+# ---------------------------------------------------------------------------
+
+
+async def _owner_main_text(conn: Any) -> str:
+    """Компактная сводка реестра на главном экране панели владельца."""
+    total = await repo.count_active_admins(conn)
+    resting = await repo.count_rest_resting(conn)
+    failed = await repo.count_rest_failed(conn)
+    today = await repo.get_rest_today_returns(conn, int(time.time()))
+    lines = ["◼ Панель владельца", "Выберите раздел:", ""]
+    if total == 0:
+        lines.extend(["🛌 Отдыхающие", "Админов пока нет"])
+        return "\n".join(lines)
+    lines.append("🛌 Отдыхающие")
+    lines.append(f"В строю: {max(0, total - resting - failed)} · Отдыхают: {resting}")
+    if today:
+        times = [repo.format_rest_time_of_day(timestamp) for timestamp in today[:3]]
+        if len(today) > 3:
+            times.append(f"+{len(today) - 3}")
+        lines.append(f"⏰ Сегодня: {len(today)} · {', '.join(times)}")
+    if failed > 0:
+        lines.append(f"⚠️ Ошибки доставки: {failed}")
+    return "\n".join(lines)
+
+
+def _rest_button(text: str, callback_data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=callback_data)
+
+
+def _rest_back_panel_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("⬅️ В панель", "owner:panel"))
+    return builder.as_markup()
+
+
+def _rest_duplicate_active_keyboard(record_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("✏️ Обновить существующую", f"rest:edit:{record_id}"))
+    builder.row(_rest_button("❌ Отменить добавление", "rest:cancel_add"))
+    return builder.as_markup()
+
+
+def _rest_duplicate_failed_keyboard(record_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("🔄 Повторить", f"rest:retry:{record_id}"))
+    builder.row(_rest_button("✏️ Изменить", f"rest:edit:{record_id}"))
+    builder.row(_rest_button("🗑️ Удалить", f"rest:delete:{record_id}"))
+    builder.row(_rest_button("❌ Отменить добавление", "rest:cancel_add"))
+    return builder.as_markup()
+
+
+def _rest_field_keyboard(record_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("✏️ Причина", f"rest:field:{record_id}:reason"))
+    builder.row(_rest_button("⏰ Срок", f"rest:field:{record_id}:term"))
+    builder.row(_rest_button("✏️⏰ Причина и срок", f"rest:field:{record_id}:both"))
+    builder.row(_rest_button("⬅️ Отмена", "rest:cancel_edit"))
+    return builder.as_markup()
+
+
+def _rest_overdue_keyboard(record_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        _rest_button(
+            "💾 Сохранить как просроченную",
+            f"rest:confirm:overdue:{record_id}",
+        )
+    )
+    builder.row(_rest_button("❌ Отменить", "rest:cancel_edit"))
+    return builder.as_markup()
+
+
+def _rest_cancel_edit_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("⬅️ Отмена", "rest:cancel_edit"))
+    return builder.as_markup()
+
+
+def _rest_confirm_delete_keyboard(record_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("✅ Удалить", f"rest:confirm:delete:{record_id}"))
+    builder.row(_rest_button("↩️ Отмена", "rest:cancel_edit"))
+    return builder.as_markup()
+
+
+def _rest_list_keyboard(
+    rows: list[Any],
+    page: int,
+    total_pages: int,
+    failed_count: int,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for row in rows:
+        record_id = int(row["id"])
+        builder.row(
+            _rest_button("✏️ Изменить", f"rest:edit:{record_id}"),
+            _rest_button("🗑️ Удалить", f"rest:delete:{record_id}"),
+        )
+    footer = [_rest_button("➕ Добавить отдых", "rest:add")]
+    if failed_count > 0:
+        footer.insert(1, _rest_button(f"⚠️ Не доставлено ({failed_count})", "rest:failed:0"))
+    footer.append(_rest_button("⬅️ В панель", "owner:panel"))
+    builder.row(*footer)
+    if total_pages > 1:
+        navigation = []
+        if page > 0:
+            navigation.append(_rest_button("⬅️", f"rest:list:{page - 1}"))
+        if page < total_pages - 1:
+            navigation.append(_rest_button("➡️", f"rest:list:{page + 1}"))
+        if navigation:
+            builder.row(*navigation)
+    return builder.as_markup()
+
+
+def _rest_empty_list_keyboard(failed_count: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    if failed_count > 0:
+        builder.row(_rest_button(f"⚠️ Не доставлено ({failed_count})", "rest:failed:0"))
+    builder.row(_rest_button("➕ Добавить отдых", "rest:add"))
+    builder.row(_rest_button("⬅️ В панель", "owner:panel"))
+    return builder.as_markup()
+
+
+def _rest_failed_keyboard(
+    rows: list[Any],
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for row in rows:
+        record_id = int(row["id"])
+        builder.row(
+            _rest_button("🔄 Повторить", f"rest:retry:{record_id}"),
+            _rest_button("✏️ Изменить", f"rest:edit:{record_id}"),
+            _rest_button("🗑️ Удалить", f"rest:delete:{record_id}"),
+        )
+    builder.row(_rest_button("⬅️ В панель", "owner:panel"))
+    if total_pages > 1:
+        navigation = []
+        if page > 0:
+            navigation.append(_rest_button("⬅️", f"rest:failed:{page - 1}"))
+        if page < total_pages - 1:
+            navigation.append(_rest_button("➡️", f"rest:failed:{page + 1}"))
+        if navigation:
+            builder.row(*navigation)
+    return builder.as_markup()
+
+
+def _rest_failed_empty_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_rest_button("🛌 К списку", "rest:list:0"))
+    builder.row(_rest_button("⬅️ В панель", "owner:panel"))
+    return builder.as_markup()
+
+
+async def _rest_admin_pick_keyboard(
+    conn: aiosqlite.Connection,
+    admins: list[Any],
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for admin in admins:
+        name = await repo.format_rest_admin_name(
+            conn, int(admin["tg_user_id"]), None
+        )
+        builder.row(_rest_button(f"👤 {name}", f"rest:pick:{int(admin['tg_user_id'])}"))
+    if total_pages > 1:
+        navigation = []
+        if page > 0:
+            navigation.append(_rest_button("⬅️", f"rest:pick_page:{page - 1}"))
+        if page < total_pages - 1:
+            navigation.append(_rest_button("➡️", f"rest:pick_page:{page + 1}"))
+        if navigation:
+            builder.row(*navigation)
+    builder.row(_rest_button("❌ Отмена", "rest:cancel_add"))
+    return builder.as_markup()
+
+
+async def _build_rest_list_text(
+    conn: aiosqlite.Connection, rows: list[Any]
+) -> str:
+    parts: list[str] = []
+    for row in rows:
+        name = await repo.format_rest_admin_name(
+            conn, int(row["admin_id"]), row["admin_name"]
+        )
+        when = repo.format_rest_msk(int(row["return_at"]))
+        reason = repo.format_rest_reason_preview(row["reason"])
+        parts.append(f"🟡 {name} — до {when} MSK\n   {reason}")
+    return "\n\n".join(parts)
+
+
+async def _build_rest_failed_text(
+    conn: aiosqlite.Connection, rows: list[Any]
+) -> str:
+    parts: list[str] = []
+    for row in rows:
+        name = await repo.format_rest_admin_name(
+            conn, int(row["admin_id"]), row["admin_name"]
+        )
+        when = repo.format_rest_msk(int(row["return_at"]))
+        reason = repo.format_rest_reason_preview(row["reason"])
+        error = repo.format_rest_error_preview(row["last_error"])
+        parts.append(
+            f"🟡 {name} — до {when} MSK\n   {reason}\n   ⚠️ Ошибка: {error}"
+        )
+    return "\n\n".join(parts)
+
+
+async def _rest_list_payload(
+    conn: aiosqlite.Connection, page: int
+) -> dict[str, Any]:
+    page = max(0, int(page))
+    total_admins = await repo.count_active_admins(conn)
+    if total_admins == 0:
+        return {
+            "text": "🛌 Отдыхающие\n\nАдминов пока нет",
+            "keyboard": _rest_back_panel_keyboard(),
+            "source": "list",
+            "page": 0,
+        }
+    resting = await repo.count_rest_resting(conn)
+    failed = await repo.count_rest_failed(conn)
+    if resting == 0:
+        if failed == 0:
+            text = "✅ Все админы в строю."
+        else:
+            text = f"✅ Активных записей отдыха нет\n⚠️ Ошибки доставки: {failed}"
+        return {
+            "text": text,
+            "keyboard": _rest_empty_list_keyboard(failed),
+            "source": "list",
+            "page": 0,
+        }
+    size = repo.REST_PAGE_SIZE_MAX
+    probe = await repo.list_rest_active(conn, size, 0)
+    text = await _build_rest_list_text(conn, probe)
+    if len(text) > repo.REST_TEXT_SOFT_LIMIT:
+        size = repo.REST_PAGE_SIZE
+    total_pages = max(1, math.ceil(resting / size))
+    if page >= total_pages:
+        page = total_pages - 1
+    rows = await repo.list_rest_active(conn, size, page * size)
+    text = await _build_rest_list_text(conn, rows)
+    return {
+        "text": text,
+        "keyboard": _rest_list_keyboard(rows, page, total_pages, failed),
+        "source": "list",
+        "page": page,
+    }
+
+
+async def _rest_failed_payload(
+    conn: aiosqlite.Connection, page: int
+) -> dict[str, Any]:
+    page = max(0, int(page))
+    failed = await repo.count_rest_failed(conn)
+    if failed == 0:
+        return {
+            "text": "Ошибок доставки нет",
+            "keyboard": _rest_failed_empty_keyboard(),
+            "source": "failed",
+            "page": 0,
+        }
+    size = repo.REST_PAGE_SIZE_MAX
+    probe = await repo.list_rest_failed(conn, size, 0)
+    text = await _build_rest_failed_text(conn, probe)
+    if len(text) > repo.REST_TEXT_SOFT_LIMIT:
+        size = repo.REST_PAGE_SIZE
+    total_pages = max(1, math.ceil(failed / size))
+    if page >= total_pages:
+        page = total_pages - 1
+    rows = await repo.list_rest_failed(conn, size, page * size)
+    text = await _build_rest_failed_text(conn, rows)
+    return {
+        "text": text,
+        "keyboard": _rest_failed_keyboard(rows, page, total_pages),
+        "source": "failed",
+        "page": page,
+    }
+
+
+async def _rest_present(
+    target: CallbackQuery | Message, payload: dict[str, Any]
+) -> None:
+    if hasattr(target, "edit_text"):
+        await _rest_edit_callback(
+            target, str(payload["text"]), payload["keyboard"]
+        )
+        return
+    message = getattr(target, "message", None)
+    if message is not None and hasattr(message, "edit_text"):
+        await _rest_edit_callback(
+            target, str(payload["text"]), payload["keyboard"]
+        )
+        return
+    await target.answer(
+            str(payload["text"]),
+            reply_markup=payload["keyboard"],
+            parse_mode="HTML",
+        )
+
+
+async def _rest_present_source(
+    target: CallbackQuery | Message, source: str, page: int
+) -> None:
+    conn = get_conn()
+    if source == "failed":
+        payload = await _rest_failed_payload(conn, page)
+    else:
+        payload = await _rest_list_payload(conn, page)
+    await _rest_present(target, payload)
+
+
+async def _rest_edit_callback(
+    callback: CallbackQuery,
+    text: str,
+    keyboard: InlineKeyboardMarkup | None = None,
+    *,
+    answer_text: str | None = None,
+) -> None:
+    message = callback.message
+    edited = False
+    if message is not None and hasattr(message, "edit_text"):
+        try:
+            await message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+            edited = True
+        except Exception as exc:
+            if "message is not modified" not in str(exc).lower():
+                if message is not None and hasattr(message, "answer"):
+                    try:
+                        await message.answer(
+                            text, reply_markup=keyboard, parse_mode="HTML"
+                        )
+                        edited = True
+                    except Exception:
+                        edited = False
+            else:
+                edited = True
+    elif message is not None and hasattr(message, "answer"):
+        await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+        edited = True
+    if edited:
+        await _answer_callback(callback, answer_text)
+
+
+async def _rest_callback_allowed(callback: CallbackQuery) -> bool:
+    user = callback.from_user
+    if user is None or callback.message is None:
+        return False
+    if callback.message.chat.type != ChatType.PRIVATE:
+        return False
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        return False
+    if not await repo.can_access_rest_registry(conn, user.id):
+        await _answer_callback(callback, "⛔ Доступ запрещён.", show_alert=True)
+        return False
+    return True
+
+
+async def _rest_message_ready(
+    message: Message, state: FSMContext
+) -> Any | None:
+    if message.from_user is None:
+        await state.clear()
+        await message.answer("⛔ Доступ запрещён.")
+        return None
+    if message.chat.type != ChatType.PRIVATE:
+        await state.clear()
+        await message.answer("⛔ Доступ только в личных сообщениях.")
+        return None
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        await state.clear()
+        await message.answer("⏳ База данных не инициализирована.")
+        return None
+    if not await repo.can_access_rest_registry(conn, message.from_user.id):
+        await state.clear()
+        await message.answer("⛔ Доступ запрещён.")
+        return None
+    return conn
+
+
+def _is_rest_cancel(text: str | None) -> bool:
+    value = (text or "").strip().lower()
+    return value == "/cancel" or value.startswith("/cancel ")
+
+
+async def _rest_deadline_ok(message: Message, state: FSMContext) -> bool:
+    data = await state.get_data()
+    now = int(time.time())
+    updated = int(data.get("rest_updated_at") or 0)
+    deadline = data.get("rest_deadline")
+    expired = (updated and now - updated > repo.REST_FSM_TIMEOUT_SECONDS) or (
+        deadline and int(deadline) < now
+    )
+    if expired:
+        await state.clear()
+        await message.answer("⏰ Время на ввод истекло. Начните заново.")
+        return False
+    return True
+
+
+def _rest_deadline_expired(data: dict[str, Any], now: int) -> bool:
+    updated = int(data.get("rest_updated_at") or 0)
+    deadline = data.get("rest_deadline")
+    return (updated and now - updated > repo.REST_FSM_TIMEOUT_SECONDS) or (
+        deadline and int(deadline) < now
+    )
+
+
+async def _rest_deadline_ok_callback(
+    callback: CallbackQuery, state: FSMContext
+) -> bool:
+    data = await state.get_data()
+    if _rest_deadline_expired(data, int(time.time())):
+        await state.clear()
+        await _answer_callback(
+            callback,
+            "⏰ Время на ввод истекло. Начните заново.",
+            show_alert=True,
+        )
+        return False
+    return True
+
+
+async def _rest_prepare_action(
+    conn: aiosqlite.Connection, state: FSMContext, record_id: int
+) -> tuple[str, int]:
+    """Возвращает экран-источник действия и очищает активный FSM-поток.
+
+    Для flow=add источник всегда list:0 (правило для дублей). Для flow=edit
+    сохраняется текущий список/failed-экран и страница. После этого состояние
+    очищается, чтобы действия (edit/delete/retry) не продолжали старый ввод.
+    """
+    data = await state.get_data()
+    flow = data.get("rest_flow")
+    if flow == "add":
+        source, page = "list", 0
+    else:
+        source = data.get("rest_source")
+        try:
+            page = max(0, int(data.get("rest_page") or 0))
+        except (TypeError, ValueError):
+            page = 0
+        if source not in ("list", "failed"):
+            record = await repo.get_rest_record(conn, record_id)
+            if (
+                record is not None
+                and int(record["attempts"]) >= repo.REST_MAX_ATTEMPTS
+            ):
+                source, page = "failed", 0
+            else:
+                source, page = "list", 0
+    if flow in ("add", "edit"):
+        await state.clear()
+    return source, page
+
+
+async def _rest_current_screen(
+    conn: aiosqlite.Connection, state: FSMContext, record_id: int | None = None
+) -> tuple[str, int]:
+    data = await state.get_data()
+    if data.get("rest_flow") == "add":
+        return "list", 0
+    source = data.get("rest_source")
+    page = int(data.get("rest_page") or 0)
+    if source in ("list", "failed"):
+        return source, max(0, page)
+    record = await repo.get_rest_record(conn, record_id) if record_id else None
+    if record is not None and int(record["attempts"]) >= repo.REST_MAX_ATTEMPTS:
+        return "failed", 0
+    return "list", 0
+
+
+async def _rest_not_actual(
+    target: CallbackQuery | Message,
+    state: FSMContext,
+    text: str = "Запись неактуальна или уже удалена.",
+) -> None:
+    conn = get_conn()
+    data = await state.get_data()
+    if data.get("rest_flow") == "add":
+        source, page = "list", 0
+    else:
+        source = data.get("rest_source", "list")
+        page = int(data.get("rest_page") or 0)
+        if source not in ("list", "failed"):
+            source, page = "list", 0
+    if isinstance(target, CallbackQuery):
+        await _answer_callback(target, text, show_alert=True)
+    else:
+        await target.answer(text)
+    await _rest_present_source(target, source, page)
+
+
+async def _rest_duplicate_prompt(
+    conn: aiosqlite.Connection, existing: Any
+) -> tuple[str, InlineKeyboardMarkup]:
+    name = await repo.format_rest_admin_name(
+        conn, int(existing["admin_id"]), existing["admin_name"]
+    )
+    when = repo.format_rest_msk(int(existing["return_at"]))
+    record_id = int(existing["id"])
+    if int(existing["attempts"]) < repo.REST_MAX_ATTEMPTS:
+        text = f"У {name} уже есть отдых до {when} MSK. Что сделать?"
+        keyboard = _rest_duplicate_active_keyboard(record_id)
+    else:
+        text = (
+            f"У {name} есть запись с недоставленным уведомлением "
+            f"(возврат {when} MSK). Что сделать?"
+        )
+        keyboard = _rest_duplicate_failed_keyboard(record_id)
+    return text, keyboard
+
+
+@router.callback_query(F.data == "rest:add")
+async def rest_add_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    """Запуск FSM добавления отдыха (только ЛС, owner/co_owner)."""
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    await state.clear()
+    admins = await repo.list_rest_active_admins(conn)
+    if not admins:
+        await state.clear()
+        await _rest_edit_callback(
+            callback, "Админов пока нет — некого отправлять в отдых.", _rest_back_panel_keyboard()
+        )
+        return
+    await state.set_state(RestFlow.choosing_admin)
+    await state.update_data(
+        rest_flow="add",
+        rest_source="list",
+        rest_page=0,
+        rest_deadline=int(time.time()) + repo.REST_FSM_TIMEOUT_SECONDS,
+        rest_updated_at=int(time.time()),
+    )
+    total_pages = max(1, math.ceil(len(admins) / repo.REST_PAGE_SIZE_MAX))
+    page_admins = admins[:repo.REST_PAGE_SIZE_MAX]
+    keyboard = await _rest_admin_pick_keyboard(conn, page_admins, 0, total_pages)
+    await _rest_edit_callback(callback, "Выберите администратора:", keyboard)
+
+
+@router.callback_query(F.data.startswith("rest:pick_page:"))
+async def rest_pick_page_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    if (await state.get_data()).get("rest_flow") == "add":
+        if not await _rest_deadline_ok_callback(callback, state):
+            return
+    try:
+        page = int(callback.data.split(":")[-1])
+    except ValueError:
+        page = 0
+    admins = await repo.list_rest_active_admins(conn)
+    total_pages = max(1, math.ceil(len(admins) / repo.REST_PAGE_SIZE_MAX))
+    page = max(0, min(page, total_pages - 1))
+    page_admins = admins[page * repo.REST_PAGE_SIZE_MAX : (page + 1) * repo.REST_PAGE_SIZE_MAX]
+    keyboard = await _rest_admin_pick_keyboard(
+        conn, page_admins, page, total_pages
+    )
+    await _rest_edit_callback(callback, "Выберите администратора:", keyboard)
+
+
+@router.callback_query(F.data.startswith("rest:pick:"))
+async def rest_pick_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    if (await state.get_data()).get("rest_flow") == "add":
+        if not await _rest_deadline_ok_callback(callback, state):
+            return
+    try:
+        tg_user_id = int(callback.data.split(":")[-1])
+    except ValueError:
+        await _answer_callback(callback, "Некорректный админ.", show_alert=True)
+        return
+    admin = await repo.get_admin_by_tg_id(conn, tg_user_id)
+    if (
+        admin is None
+        or not _field(admin, "is_active", 1)
+        or _field(admin, "role") not in repo.REST_ACTIVE_ROLES
+    ):
+        await _answer_callback(callback, "Админ недоступен.", show_alert=True)
+        return
+    existing = await repo.get_rest_by_admin(conn, tg_user_id)
+    if existing is not None:
+        text, keyboard = await _rest_duplicate_prompt(conn, existing)
+        await state.update_data(
+            rest_flow="add",
+            rest_admin_tg_id=tg_user_id,
+            rest_existing_id=int(existing["id"]),
+            rest_source="list",
+            rest_page=0,
+        )
+        await _rest_edit_callback(callback, text, keyboard)
+        return
+    name = await repo.format_rest_admin_name(conn, tg_user_id)
+    await state.update_data(
+        rest_flow="add",
+        rest_admin_tg_id=tg_user_id,
+        rest_reason="",
+        rest_term_attempts=0,
+        rest_deadline=int(time.time()) + repo.REST_FSM_TIMEOUT_SECONDS,
+        rest_updated_at=int(time.time()),
+    )
+    await state.set_state(RestFlow.waiting_reason)
+    await _rest_edit_callback(
+        callback,
+        f"Причина отдыха для {name}?",
+        _rest_cancel_edit_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("rest:list:"))
+async def rest_list_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        page = int(callback.data.split(":")[-1])
+    except ValueError:
+        page = 0
+    data = await state.get_data()
+    if data.get("rest_flow") in ("add", "edit"):
+        await state.clear()
+    payload = await _rest_list_payload(conn, page)
+    await state.update_data(rest_source="list", rest_page=payload["page"])
+    await _rest_edit_callback(callback, str(payload["text"]), payload["keyboard"])
+
+
+@router.callback_query(F.data.startswith("rest:failed:"))
+async def rest_failed_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        page = int(callback.data.split(":")[-1])
+    except ValueError:
+        page = 0
+    data = await state.get_data()
+    if data.get("rest_flow") in ("add", "edit"):
+        await state.clear()
+    payload = await _rest_failed_payload(conn, page)
+    await state.update_data(rest_source="failed", rest_page=payload["page"])
+    await _rest_edit_callback(callback, str(payload["text"]), payload["keyboard"])
+
+
+@router.callback_query(F.data.startswith("rest:retry:"))
+async def rest_retry_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        record_id = int(callback.data.split(":")[-1])
+    except ValueError:
+        await _answer_callback(callback, "Некорректная запись.", show_alert=True)
+        return
+    record = await repo.get_rest_record(conn, record_id)
+    if record is None or not await _rest_admin_active(conn, record):
+        await _rest_not_actual(callback, state)
+        return
+    source, page = await _rest_prepare_action(conn, state, record_id)
+    await repo.retry_rest_record(conn, record_id)
+    await state.clear()
+    await _rest_present_source(callback, source, page)
+
+
+@router.callback_query(F.data.startswith("rest:edit:"))
+async def rest_edit_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        record_id = int(callback.data.split(":")[-1])
+    except ValueError:
+        await _answer_callback(callback, "Некорректная запись.", show_alert=True)
+        return
+    record = await repo.get_rest_record(conn, record_id)
+    if record is None or not await _rest_admin_active(conn, record):
+        await _rest_not_actual(callback, state)
+        return
+    source, page = await _rest_prepare_action(conn, state, record_id)
+    await state.update_data(
+        rest_flow="edit",
+        rest_record_id=record_id,
+        rest_source=source,
+        rest_page=page,
+        rest_edit_field=None,
+        rest_term_attempts=0,
+        rest_deadline=int(time.time()) + repo.REST_FSM_TIMEOUT_SECONDS,
+    )
+    name = await repo.format_rest_admin_name(
+        conn, int(record["admin_id"]), record["admin_name"]
+    )
+    await _rest_edit_callback(
+        callback,
+        f"Что изменить у {name}?",
+        _rest_field_keyboard(record_id),
+    )
+
+
+@router.callback_query(F.data.startswith("rest:field:"))
+async def rest_field_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 4 or parts[3] not in ("reason", "term", "both"):
+        await _answer_callback(callback, "Некорректное поле.", show_alert=True)
+        return
+    conn = get_conn()
+    try:
+        record_id = int(parts[2])
+    except ValueError:
+        await _answer_callback(callback, "Некорректная запись.", show_alert=True)
+        return
+    record = await repo.get_rest_record(conn, record_id)
+    if record is None or not await _rest_admin_active(conn, record):
+        await _rest_not_actual(callback, state)
+        return
+    source, page = await _rest_prepare_action(conn, state, record_id)
+    field = parts[3]
+    await state.update_data(
+        rest_flow="edit",
+        rest_record_id=record_id,
+        rest_source=source,
+        rest_page=page,
+        rest_edit_field=field,
+        rest_term_attempts=0,
+        rest_deadline=int(time.time()) + repo.REST_FSM_TIMEOUT_SECONDS,
+        rest_updated_at=int(time.time()),
+    )
+    name = await repo.format_rest_admin_name(
+        conn, int(record["admin_id"]), record["admin_name"]
+    )
+    current_reason = repo.format_rest_full_reason(record["reason"])
+    current_term = repo.format_rest_msk(int(record["return_at"]))
+    if field == "reason":
+        await state.set_state(RestFlow.edit_reason)
+        await _rest_edit_callback(
+            callback,
+            f"Текущая причина: {current_reason}\nНовая причина отдыха для {name}?",
+            _rest_cancel_edit_keyboard(),
+        )
+    elif field == "term":
+        await state.set_state(RestFlow.edit_term)
+        await _rest_edit_callback(
+            callback,
+            f"Текущий срок: {current_term} MSK\n"
+            f"Новый срок возврата для {name}? "
+            "(например «2 часа», «завтра 18:00» или «12.12 18:00»)",
+            _rest_cancel_edit_keyboard(),
+        )
+    else:
+        await state.set_state(RestFlow.edit_both_reason)
+        await _rest_edit_callback(
+            callback,
+            f"Текущая причина: {current_reason}\n"
+            f"Текущий срок: {current_term} MSK\n"
+            f"Новая причина отдыха для {name}?",
+            _rest_cancel_edit_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "rest:cancel_add")
+async def rest_cancel_add_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    await state.clear()
+    await _rest_edit_callback(
+        callback,
+        "❌ Добавление отменено. Старая запись не изменена.",
+        _rest_back_panel_keyboard(),
+    )
+
+
+@router.callback_query(F.data.in_({"rest:cancel_edit", "rest:cancel_action"}))
+async def rest_cancel_edit_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    data = await state.get_data()
+    if data.get("rest_flow") == "add":
+        source, page = "list", 0
+    else:
+        source = data.get("rest_source", "list")
+        page = int(data.get("rest_page") or 0)
+        if source not in ("list", "failed"):
+            source, page = "list", 0
+    await state.clear()
+    await _rest_present_source(callback, source, page)
+
+
+@router.callback_query(F.data.startswith("rest:delete:"))
+async def rest_delete_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        record_id = int(callback.data.split(":")[-1])
+    except ValueError:
+        await _answer_callback(callback, "Некорректная запись.", show_alert=True)
+        return
+    record = await repo.get_rest_record(conn, record_id)
+    if record is None or not await _rest_admin_active(conn, record):
+        await _rest_not_actual(callback, state)
+        return
+    source, page = await _rest_prepare_action(conn, state, record_id)
+    await state.update_data(rest_source=source, rest_page=page)
+    name = await repo.format_rest_admin_name(
+        conn, int(record["admin_id"]), record["admin_name"]
+    )
+    when = repo.format_rest_msk(int(record["return_at"]))
+    await _rest_edit_callback(
+        callback,
+        f"Удалить запись для {name} (до {when} MSK)?",
+        _rest_confirm_delete_keyboard(record_id),
+    )
+
+
+@router.callback_query(F.data.startswith("rest:confirm:delete:"))
+async def rest_confirm_delete_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        record_id = int(callback.data.split(":")[-1])
+    except ValueError:
+        await _answer_callback(callback, "Некорректная запись.", show_alert=True)
+        return
+    record = await repo.get_rest_record(conn, record_id)
+    if record is None or not await _rest_admin_active(conn, record):
+        await _rest_not_actual(callback, state)
+        return
+    data = await state.get_data()
+    if data.get("rest_flow") == "add":
+        source, page = "list", 0
+    else:
+        source = data.get("rest_source", "list")
+        page = int(data.get("rest_page") or 0)
+        if source not in ("list", "failed"):
+            source, page = "list", 0
+    await repo.delete_rest_record(conn, record_id)
+    await state.clear()
+    await _rest_present_source(callback, source, page)
+
+
+@router.callback_query(F.data.startswith("rest:confirm:overdue:"))
+async def rest_confirm_overdue_callback(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    if not await _rest_callback_allowed(callback):
+        return
+    conn = get_conn()
+    try:
+        record_id = int(callback.data.split(":")[-1])
+    except ValueError:
+        await _answer_callback(callback, "Некорректная запись.", show_alert=True)
+        return
+    record = await repo.get_rest_record(conn, record_id)
+    if record is None or not await _rest_admin_active(conn, record):
+        await _rest_not_actual(callback, state)
+        return
+    data = await state.get_data()
+    pending_return_at = int(data.get("rest_pending_return_at") or 0)
+    if pending_return_at <= 0:
+        await _answer_callback(callback, "Срок не выбран.", show_alert=True)
+        return
+    kwargs: dict[str, Any] = {"return_at": pending_return_at}
+    if data.get("rest_edit_field") == "both" and data.get("rest_pending_reason"):
+        kwargs["reason"] = str(data["rest_pending_reason"])
+    await repo.edit_rest_record(conn, record_id, **kwargs)
+    source = data.get("rest_source", "list")
+    page = int(data.get("rest_page") or 0)
+    if source not in ("list", "failed"):
+        source, page = "list", 0
+    await state.clear()
+    await _rest_present_source(callback, source, page)
+
+
+async def _rest_admin_active(conn: aiosqlite.Connection, record: Any) -> bool:
+    if record is None:
+        return False
+    if int(record["notified"]) != 0:
+        return False
+    admin = await repo.get_admin_by_tg_id(conn, int(record["admin_id"]))
+    return (
+        admin is not None
+        and bool(_field(admin, "is_active", 1))
+        and _field(admin, "role") in repo.REST_ACTIVE_ROLES
+    )
+
+
+@router.message(StateFilter(RestFlow.choosing_admin), F.chat.type == ChatType.PRIVATE)
+async def rest_add_choosing_admin_input(message: Message, state: FSMContext) -> None:
+    conn = await _rest_message_ready(message, state)
+    if conn is None:
+        return
+    if _is_rest_cancel(message.text):
+        await state.clear()
+        await message.answer("❌ Добавление отменено.")
+        return
+    if not await _rest_deadline_ok(message, state):
+        return
+    await message.answer("Выберите администратора кнопкой ниже.")
+
+
+@router.message(StateFilter(RestFlow.waiting_reason), F.chat.type == ChatType.PRIVATE)
+async def rest_add_reason_input(message: Message, state: FSMContext) -> None:
+    conn = await _rest_message_ready(message, state)
+    if conn is None:
+        return
+    if _is_rest_cancel(message.text):
+        await state.clear()
+        await message.answer("❌ Добавление отменено.")
+        return
+    if not await _rest_deadline_ok(message, state):
+        return
+    reason = (message.text or "").strip()[: repo.REST_REASON_MAX_LENGTH]
+    if not reason:
+        await message.answer("Введите причину текстом.")
+        return
+    await state.update_data(
+        rest_reason=reason,
+        rest_term_attempts=0,
+        rest_deadline=int(time.time()) + repo.REST_FSM_TIMEOUT_SECONDS,
+    )
+    await state.set_state(RestFlow.waiting_term)
+    await message.answer(
+        "Когда вернётся? Введите срок, например «2 часа», "
+        "«завтра 18:00» или «12.12 18:00»."
+    )
+
+
+@router.message(StateFilter(RestFlow.waiting_term), F.chat.type == ChatType.PRIVATE)
+async def rest_add_term_input(message: Message, state: FSMContext) -> None:
+    conn = await _rest_message_ready(message, state)
+    if conn is None:
+        return
+    if _is_rest_cancel(message.text):
+        await state.clear()
+        await message.answer("❌ Добавление отменено.")
+        return
+    if not await _rest_deadline_ok(message, state):
+        return
+    data = await state.get_data()
+    attempts = int(data.get("rest_term_attempts") or 0) + 1
+    try:
+        return_at = repo.parse_rest_return_at(message.text, allow_past=False)
+    except ValueError as exc:
+        if attempts >= repo.REST_TERM_MAX_ATTEMPTS:
+            await state.clear()
+            await message.answer(
+                f"❌ {exc} После 3 попыток добавление отменено."
+            )
+            return
+        await state.update_data(rest_term_attempts=attempts)
+        remaining = repo.REST_TERM_MAX_ATTEMPTS - attempts
+        await message.answer(
+            f"{exc} Попробуйте ещё раз (осталось {remaining})."
+        )
+        return
+    admin_tg_id = int(data.get("rest_admin_tg_id") or 0)
+    existing = await repo.get_rest_by_admin(conn, admin_tg_id)
+    if existing is not None:
+        text, keyboard = await _rest_duplicate_prompt(conn, existing)
+        await state.update_data(rest_existing_id=int(existing["id"]))
+        await message.answer(text, reply_markup=keyboard)
+        return
+    admin = await repo.get_admin_by_tg_id(conn, admin_tg_id)
+    if (
+        admin is None
+        or not _field(admin, "is_active", 1)
+        or _field(admin, "role") not in repo.REST_ACTIVE_ROLES
+    ):
+        await state.clear()
+        await message.answer("Админ недоступен. Добавление отменено.")
+        return
+    plain_name = await repo._rest_plain_admin_name(conn, admin_tg_id)
+    try:
+        await repo.add_rest_record(
+            conn,
+            admin_id=admin_tg_id,
+            admin_name=plain_name,
+            reason=str(data.get("rest_reason") or ""),
+            return_at=return_at,
+        )
+    except sqlite3.IntegrityError:
+        await conn.rollback()
+        existing = await repo.get_rest_by_admin(conn, admin_tg_id)
+        if existing is not None:
+            text, keyboard = await _rest_duplicate_prompt(conn, existing)
+            await state.update_data(rest_existing_id=int(existing["id"]))
+            await message.answer(text, reply_markup=keyboard)
+            return
+        await state.clear()
+        await message.answer("Не удалось сохранить запись. Попробуйте ещё раз.")
+        return
+    await state.clear()
+    name = await repo.format_rest_admin_name(conn, admin_tg_id, plain_name)
+    await message.answer(
+        f"✅ Отдых сохранён: {name} — до {repo.format_rest_msk(return_at)} MSK."
+    )
+    payload = await _rest_list_payload(conn, 0)
+    await message.answer(
+        str(payload["text"]),
+        reply_markup=payload["keyboard"],
+        parse_mode="HTML",
+    )
+
+
+async def _rest_edit_common_check(
+    message: Message, state: FSMContext
+) -> tuple[Any, dict[str, Any], dict[str, Any]] | None:
+    conn = await _rest_message_ready(message, state)
+    if conn is None:
+        return None
+    if _is_rest_cancel(message.text):
+        await state.clear()
+        await message.answer("❌ Редактирование отменено.")
+        return None
+    if not await _rest_deadline_ok(message, state):
+        return None
+    data = await state.get_data()
+    record_id = data.get("rest_record_id")
+    record = (
+        await repo.get_rest_record(conn, int(record_id))
+        if isinstance(record_id, int)
+        else None
+    )
+    if record is None or not await _rest_admin_active(conn, record):
+        data = await state.get_data()
+        if data.get("rest_flow") == "add":
+            source, page = "list", 0
+        else:
+            source = data.get("rest_source", "list")
+            page = int(data.get("rest_page") or 0)
+            if source not in ("list", "failed"):
+                source, page = "list", 0
+        await state.clear()
+        await message.answer("Запись неактуальна или уже удалена.")
+        await _rest_present_source(message, source, page)
+        return None
+    return conn, data, record
+
+
+@router.message(StateFilter(RestFlow.edit_reason), F.chat.type == ChatType.PRIVATE)
+async def rest_edit_reason_input(message: Message, state: FSMContext) -> None:
+    checked = await _rest_edit_common_check(message, state)
+    if checked is None:
+        return
+    conn, data, record = checked
+    reason = (message.text or "").strip()[: repo.REST_REASON_MAX_LENGTH]
+    if not reason:
+        await message.answer("Введите причину текстом.")
+        return
+    await repo.edit_rest_record(conn, int(record["id"]), reason=reason)
+    source = data.get("rest_source", "list")
+    page = int(data.get("rest_page") or 0)
+    if source not in ("list", "failed"):
+        source, page = "list", 0
+    await state.clear()
+    await _rest_present_source(message, source, page)
+
+
+@router.message(StateFilter(RestFlow.edit_both_reason), F.chat.type == ChatType.PRIVATE)
+async def rest_edit_both_reason_input(message: Message, state: FSMContext) -> None:
+    checked = await _rest_edit_common_check(message, state)
+    if checked is None:
+        return
+    conn, data, record = checked
+    reason = (message.text or "").strip()[: repo.REST_REASON_MAX_LENGTH]
+    if not reason:
+        await message.answer("Введите причину текстом.")
+        return
+    await state.update_data(
+        rest_pending_reason=reason,
+        rest_term_attempts=0,
+        rest_deadline=int(time.time()) + repo.REST_FSM_TIMEOUT_SECONDS,
+    )
+    await state.set_state(RestFlow.edit_both_term)
+    await message.answer(
+        "Теперь новый срок возврата, например «2 часа» "
+        "или «12.12 18:00»."
+    )
+
+
+async def _rest_edit_term_save(
+    message: Message,
+    state: FSMContext,
+    data: dict[str, Any],
+    record: Any,
+    *,
+    pending_reason: str | None,
+) -> None:
+    conn = get_conn()
+    attempts = int(data.get("rest_term_attempts") or 0) + 1
+    try:
+        return_at = repo.parse_rest_return_at(message.text, allow_past=True)
+    except ValueError as exc:
+        if attempts >= repo.REST_TERM_MAX_ATTEMPTS:
+            await state.clear()
+            await message.answer(
+                f"❌ {exc} После 3 попыток редактирование отменено."
+            )
+            return
+        await state.update_data(rest_term_attempts=attempts)
+        remaining = repo.REST_TERM_MAX_ATTEMPTS - attempts
+        await message.answer(
+            f"{exc} Попробуйте ещё раз (осталось {remaining})."
+        )
+        return
+    record_id = int(record["id"])
+    if return_at > int(time.time()):
+        kwargs: dict[str, Any] = {"return_at": return_at}
+        if pending_reason is not None:
+            kwargs["reason"] = pending_reason
+        await repo.edit_rest_record(conn, record_id, **kwargs)
+    else:
+        await state.update_data(
+            rest_pending_return_at=return_at,
+            rest_pending_reason=pending_reason,
+        )
+        await message.answer(
+            "⚠️ Указанный срок уже в прошлом. Сохранить как просроченную?",
+            reply_markup=_rest_overdue_keyboard(record_id),
+        )
+        return
+    source = data.get("rest_source", "list")
+    page = int(data.get("rest_page") or 0)
+    if source not in ("list", "failed"):
+        source, page = "list", 0
+    await state.clear()
+    await _rest_present_source(message, source, page)
+
+
+@router.message(StateFilter(RestFlow.edit_term), F.chat.type == ChatType.PRIVATE)
+async def rest_edit_term_input(message: Message, state: FSMContext) -> None:
+    checked = await _rest_edit_common_check(message, state)
+    if checked is None:
+        return
+    conn, data, record = checked
+    await _rest_edit_term_save(
+        message, state, data, record, pending_reason=None
+    )
+
+
+@router.message(StateFilter(RestFlow.edit_both_term), F.chat.type == ChatType.PRIVATE)
+async def rest_edit_both_term_input(message: Message, state: FSMContext) -> None:
+    checked = await _rest_edit_common_check(message, state)
+    if checked is None:
+        return
+    conn, data, record = checked
+    await _rest_edit_term_save(
+        message,
+        state,
+        data,
+        record,
+        pending_reason=data.get("rest_pending_reason"),
     )

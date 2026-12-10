@@ -48,3 +48,15 @@ class MentionTriggerStates(StatesGroup):
     waiting_tag = State()
     choosing_admin = State()
     confirming = State()
+
+
+class RestFlow(StatesGroup):
+    """Состояния реестра отдыхающих (только ЛС)."""
+
+    choosing_admin = State()
+    waiting_reason = State()
+    waiting_term = State()
+    edit_reason = State()
+    edit_term = State()
+    edit_both_reason = State()
+    edit_both_term = State()

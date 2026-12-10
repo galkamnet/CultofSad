@@ -18,6 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 import repositories as repo
+from shadow_handlers import finalize_shadow_closed_ticket, relay_shadow_message
 from config import settings
 from database import get_conn
 from keyboards import categories_keyboard, ticket_card_keyboard, welcome_menu_keyboard
@@ -222,7 +223,8 @@ def _ticket_card_text(
         lines.append(f"Взял в работу: {format_display_tag(assigned_tag)}")
     status_value = str(_field(ticket, "status", "open") or "open")
     lines.append(f"Статус: {_TICKET_STATUS_LABELS.get(status_value, status_value)}")
-    lines.append("Ответьте Reply на это сообщение или на сообщение пользователя ниже.")
+    if status_value != "closed":
+        lines.append("Ответьте Reply на это сообщение или на сообщение пользователя ниже.")
     return "\n".join(lines)
 
 
@@ -455,6 +457,13 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
         return
     user = await repo.ensure_user(conn, message.from_user.id)
 
+    if await repo.has_shadow_watchers(conn, message.from_user.id):
+        await state.clear()
+        await message.answer(
+            "Вы в режиме наблюдения. Отключите его командой /unshadow, чтобы писать в тикеты."
+        )
+        return
+
     data = await state.get_data()
     category_id = data.get("category_id")
     if category_id is None:
@@ -522,6 +531,14 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
     except Exception:
         logger.exception("Не удалось отправить тикет %s в админ-группу", ticket_id)
         await repo.close_ticket(conn, ticket_id)
+        try:
+            await finalize_shadow_closed_ticket(bot, conn, ticket_id)
+        except Exception:
+            logger.warning(
+                "SHADOW: не удалось уведомить наблюдателей об ошибке ticket=%s",
+                ticket_id,
+                exc_info=True,
+            )
         await state.clear()
         await message.answer("Не удалось отправить обращение. Попробуйте ещё раз позже.")
         return
@@ -547,6 +564,15 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
         group_message_id=group_content.message_id,
     )
 
+    try:
+        await relay_shadow_message(bot, conn, ticket, content, "user")
+    except Exception:
+        logger.warning(
+            "SHADOW: relay после сообщения пользователя не удался ticket=%s",
+            ticket_id,
+            exc_info=True,
+        )
+
     await state.clear()
     await message.answer(f"Обращение { _field(ticket, 'public_ref')} создано. Ответ придёт сюда.")
 
@@ -563,6 +589,12 @@ async def user_followup_message(message: Message, bot: Bot) -> None:
     if await repo.is_user_banned(conn, message.from_user.id):
         return
     user = await repo.ensure_user(conn, message.from_user.id)
+
+    if await repo.has_shadow_watchers(conn, message.from_user.id):
+        await message.answer(
+            "Вы в режиме наблюдения. Отключите его командой /unshadow, чтобы писать в тикеты."
+        )
+        return
 
     ticket_id = await repo.get_latest_open_ticket_id_for_user(conn, _field(user, "id"))
     if ticket_id is None:
@@ -601,6 +633,27 @@ async def user_followup_message(message: Message, bot: Bot) -> None:
         group_message_id=group_content.message_id,
     )
     await repo.mark_ticket_user_followup(conn, ticket_id)
+    try:
+        await relay_shadow_message(bot, conn, ticket, content, "user")
+    except Exception:
+        logger.warning(
+            "SHADOW: relay после follow-up не удался ticket=%s",
+            ticket_id,
+            exc_info=True,
+        )
+    if _field(ticket, "inactive_prompt_sent_at") or _field(
+        ticket, "inactive_snoozed_until"
+    ):
+        try:
+            from inactive_tickets import resume_inactive_state
+
+            await resume_inactive_state(bot, conn, ticket)
+        except Exception:
+            logger.debug(
+                "Не удалось сбросить состояние неактивности ticket=%s",
+                ticket_id,
+                exc_info=True,
+            )
     await message.answer("Сообщение отправлено в ваше обращение.")
 
 
@@ -678,6 +731,31 @@ async def admin_group_reply(message: Message, bot: Bot) -> None:
         message_id=int(message_db_id),
     )
     await repo.mark_ticket_admin_replied(conn, ticket_id, _field(admin, "id"))
+    try:
+        await relay_shadow_message(
+            bot, conn, ticket, content, "admin", admin_tag=tag
+        )
+    except Exception:
+        logger.warning(
+            "SHADOW: relay после ответа админа не удался ticket=%s",
+            ticket_id,
+            exc_info=True,
+        )
+    if _field(ticket, "inactive_prompt_sent_at") or _field(
+        ticket, "inactive_snoozed_until"
+    ):
+        try:
+            from inactive_tickets import build_resumed_admin_text, resume_inactive_state
+
+            await resume_inactive_state(
+                bot, conn, ticket, build_resumed_admin_text(ticket)
+            )
+        except Exception:
+            logger.debug(
+                "Не удалось сбросить состояние неактивности ticket=%s",
+                ticket_id,
+                exc_info=True,
+            )
 
 
 @admin_router.callback_query(F.data.startswith("ticket:"))
@@ -829,6 +907,13 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
         ticket_id=ticket_id,
         message_id=getattr(callback.message, "message_id", None),
     )
+    try:
+        await finalize_shadow_closed_ticket(bot, conn, ticket_id)
+    except Exception:
+        logger.exception(
+            "SHADOW: не удалось уведомить наблюдателей о закрытии ticket=%s",
+            ticket_id,
+        )
 
     user_tg_id = _field(ticket, "user_tg_id")
     public_ref = _field(ticket, "public_ref")

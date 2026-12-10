@@ -22,6 +22,9 @@ DEFAULT_RULES_POST_URL = "https://t.me/CULTOFTHESADER/3"
 DEFAULT_SUPPORT_USERNAME = "@TEH33helL7bot"
 DEFAULT_ADMIN_WEEKLY_MESSAGE_NORM = 200
 
+# Часовой пояс для отображения сроков отдыха: Europe/Moscow (UTC+3, без перехода на летнее время).
+OWNER_TIMEZONE = "Europe/Moscow"
+
 
 def _admin_weekly_message_norm_from_env() -> int:
     """ADMIN_WEEKLY_MESSAGE_NORM: пусто/нечисло/<=0 -> дефолт 200."""
@@ -42,6 +45,10 @@ ADMIN_WEEKLY_MESSAGE_NORM: int = _admin_weekly_message_norm_from_env()
 SPAM_MAX_TICKETS = 3
 SPAM_WINDOW_MINUTES = 15
 SPAM_BLOCK_DURATION_MINUTES = 60
+
+# Авто-закрытие неактивных тикетов (последним ответил админ, пользователь молчит).
+DEFAULT_INACTIVE_TICKET_DAYS = 5
+DEFAULT_INACTIVE_TICKET_GRACE_HOURS = 72
 
 
 class Settings(BaseModel):
@@ -88,6 +95,14 @@ class Settings(BaseModel):
     admin_weekly_message_norm: int = Field(
         default=ADMIN_WEEKLY_MESSAGE_NORM,
         description="Норма сообщений за неделю на администратора (ADMIN_WEEKLY_MESSAGE_NORM)",
+    )
+    inactive_ticket_days: int = Field(
+        default=DEFAULT_INACTIVE_TICKET_DAYS,
+        description="Срок молчания пользователя после ответа админа, дни (INACTIVE_TICKET_DAYS)",
+    )
+    inactive_ticket_grace_hours: int = Field(
+        default=DEFAULT_INACTIVE_TICKET_GRACE_HOURS,
+        description="Ожидание реакции владельцев до автозакрытия, часы (INACTIVE_TICKET_GRACE_HOURS)",
     )
 
     @field_validator("bot_token")
@@ -207,6 +222,12 @@ def load_settings() -> Settings:
             "SPAM_BLOCK_DURATION_MINUTES", SPAM_BLOCK_DURATION_MINUTES
         ),
         admin_weekly_message_norm=ADMIN_WEEKLY_MESSAGE_NORM,
+        inactive_ticket_days=_spam_counter_from_env(
+            "INACTIVE_TICKET_DAYS", DEFAULT_INACTIVE_TICKET_DAYS
+        ),
+        inactive_ticket_grace_hours=_spam_counter_from_env(
+            "INACTIVE_TICKET_GRACE_HOURS", DEFAULT_INACTIVE_TICKET_GRACE_HOURS
+        ),
     )
 
 
