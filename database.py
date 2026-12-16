@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from pathlib import Path
 
@@ -36,13 +37,38 @@ CREATE TABLE IF NOT EXISTS admins (
     role TEXT NOT NULL CHECK (role IN ('owner', 'co_owner', 'admin')),
     is_on_vacation BOOLEAN DEFAULT 0,
     is_active BOOLEAN DEFAULT 1,
+    is_trainee BOOLEAN DEFAULT 0,
+    approved_count INTEGER DEFAULT 0,
     telegram_username TEXT,
     inactive_count INTEGER DEFAULT 0,
+    dnd_until DATETIME,
+    is_dnd_active BOOLEAN DEFAULT 0,
+    work_schedule TEXT,
     added_by_admin_id INTEGER REFERENCES admins(id),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
+    );
 
--- 2b. Реестр отдыхающих (admin_id = admins.tg_user_id)
+    -- 2e. «Шепоты»: одноразовые личные сообщения в админ-группе.
+    -- Запись удаляется сразу после того, как адресат открыл шепот: в чате
+    -- исчезает кнопочное сообщение, в БД — строка. message_id заполняется
+    -- после отправки сообщения бота (сначала создаём запись, чтобы знать id
+    -- для callback_data, затем обновляем её фактическим message_id).
+    CREATE TABLE IF NOT EXISTS whispers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER,
+        chat_id INTEGER NOT NULL,
+        sender_id INTEGER NOT NULL,
+                target_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                -- unix timestamp (REAL); NULL = удалять никогда. Если запись не
+                -- прочитана до этого момента, фоновая задача удаляет её и
+                -- кнопочное сообщение в админ-группе.
+                expires_at REAL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_whispers_message ON whispers(message_id);
+
+    -- 2b. Реестр отдыхающих (admin_id = admins.tg_user_id)
 CREATE TABLE IF NOT EXISTS rest_registry (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     admin_id    INTEGER NOT NULL,   -- соответствует admins.tg_user_id
@@ -67,6 +93,19 @@ CREATE TABLE IF NOT EXISTS ticket_shadow_watchers (
 );
 CREATE INDEX IF NOT EXISTS idx_shadow_ticket ON ticket_shadow_watchers(ticket_id);
 
+-- 2d. Персональные горячие клавиши (шаблоны ответов) админов.
+-- trigger хранится в нижнем регистре (casefold) — так обеспечивается
+-- регистронезависимая уникальность внутри одного админа.
+CREATE TABLE IF NOT EXISTS admin_hotkeys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    trigger TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (admin_id, trigger)
+);
+CREATE INDEX IF NOT EXISTS idx_admin_hotkeys_admin ON admin_hotkeys(admin_id);
+
 -- 3. Категории тикетов
 CREATE TABLE IF NOT EXISTS categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -90,6 +129,26 @@ CREATE TABLE IF NOT EXISTS admin_categories (
     UNIQUE(admin_id, category_id)
 );
 
+-- 3b. Категории закрытой библиотеки ресурсов (только админы)
+CREATE TABLE IF NOT EXISTS resource_categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    is_active BOOLEAN DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Категория по умолчанию
+INSERT OR IGNORE INTO resource_categories (name) VALUES ('Тревога');
+
+-- 3c. Ресурсы библиотеки
+CREATE TABLE IF NOT EXISTS resources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_resources_category ON resources(category);
+
 -- 5. Тикеты
 CREATE TABLE IF NOT EXISTS tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,12 +157,25 @@ CREATE TABLE IF NOT EXISTS tickets (
     category_id INTEGER NOT NULL REFERENCES categories(id),
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'in_progress', 'waiting_user', 'closed')),
     assigned_admin_id INTEGER REFERENCES admins(id), -- Кто взял в работу
+    priority INTEGER NOT NULL DEFAULT 0, -- 0 обычный, 1 повышенный, 2 критический
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     closed_at DATETIME,
     closed_reason TEXT, -- 'closed_by_moderation' при закрытии модерацией (статус остаётся 'closed')
     inactive_prompt_sent_at INTEGER, -- unix UTC: когда владельцам отправлен запрос по неактивности
     inactive_snoozed_until INTEGER -- unix UTC: до какого момента тикет не проверять повторно
 );
+
+-- 5b. Отзывы после закрытия тикета.
+-- Намеренно НЕТ user_id: связь с пользователем только через tickets.user_id,
+-- чтобы сама таблица отзывов не содержала идентификатора.
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL UNIQUE REFERENCES tickets(id) ON DELETE CASCADE,
+    rating INTEGER NOT NULL CHECK (rating IN (1, 2, 3)),
+    comment TEXT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_created_at ON feedback(created_at);
 
 -- 6. Сообщения (История переписки)
 CREATE TABLE IF NOT EXISTS messages (
@@ -117,7 +189,7 @@ CREATE TABLE IF NOT EXISTS messages (
     tg_chat_id INTEGER NOT NULL,      -- ID чата получателя (юзер или группа)
     tg_message_id INTEGER NOT NULL,   -- ID сообщения в этом чате
 
-    kind TEXT NOT NULL CHECK (kind IN ('text', 'photo', 'video', 'document', 'voice', 'sticker')),
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'photo', 'video', 'document', 'voice', 'sticker', 'animation', 'video_note')),
     text TEXT,                       -- Актуальный текст
     caption TEXT,                    -- Подпись к медиа
     media_file_id TEXT,              -- file_id для повторной отправки
@@ -178,6 +250,17 @@ CREATE TABLE IF NOT EXISTS awards (
     emoji TEXT DEFAULT '🏆',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 9b. Ручные награды, вручённые админами пользователям (полная история).
+CREATE TABLE IF NOT EXISTS user_rewards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipient_id INTEGER,
+    issuer_id INTEGER,
+    reward_name TEXT,
+    issued_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_user_rewards_recipient ON user_rewards(recipient_id, issued_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_rewards_issuer ON user_rewards(issuer_id, issued_at DESC);
 
 -- 10. Идемпотентность Callbacks (Защита от двойных кликов)
 CREATE TABLE IF NOT EXISTS callback_idempotency (
@@ -245,6 +328,43 @@ CREATE INDEX IF NOT EXISTS idx_summons_status_expires ON summons(status, expires
 CREATE INDEX IF NOT EXISTS idx_summons_recipients_status ON summons_recipients(summons_id, status);
 CREATE INDEX IF NOT EXISTS idx_admin_duty_states_status ON admin_duty_states(status);
 
+-- 13b. Режим совещаний (/meeting): активное совещание и отметки присутствия.
+CREATE TABLE IF NOT EXISTS meetings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    initiated_by_admin_id INTEGER NOT NULL REFERENCES admins(id),
+    topic TEXT NOT NULL DEFAULT 'Общее обсуждение',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'cancelled')),
+    started_at DATETIME NOT NULL,
+    ends_at DATETIME NOT NULL,
+    finished_at DATETIME,
+    message_id INTEGER,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_meetings_chat_status ON meetings(chat_id, status);
+CREATE INDEX IF NOT EXISTS idx_meetings_ends_at ON meetings(ends_at);
+CREATE TABLE IF NOT EXISTS meeting_attendance (
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    tg_user_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'absent' CHECK (status IN ('present', 'absent')),
+    marked_at DATETIME,
+    PRIMARY KEY (meeting_id, admin_id)
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_attendance_admin ON meeting_attendance(admin_id);
+CREATE TABLE IF NOT EXISTS meeting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    tg_message_id INTEGER NOT NULL,
+    sender_tg_id INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'text',
+    text TEXT,
+    caption TEXT,
+    created_at DATETIME NOT NULL,
+    UNIQUE (meeting_id, tg_message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_messages_meeting ON meeting_messages(meeting_id, created_at);
+
 -- 14. Кампании массовых рассылок
 CREATE TABLE IF NOT EXISTS broadcast_campaigns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,6 +409,19 @@ CREATE TABLE IF NOT EXISTS mention_triggers (
 );
 CREATE INDEX IF NOT EXISTS idx_mention_triggers_tag ON mention_triggers(tag);
 
+-- 17. Триггеры вызова админов: слово в чате → уведомление админу
+CREATE TABLE IF NOT EXISTS admin_triggers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    word TEXT NOT NULL UNIQUE,
+    trigger_type TEXT NOT NULL DEFAULT 'call_admin'
+        CHECK (trigger_type IN ('call_admin')),
+    target_tg_id INTEGER NOT NULL,
+    target_username TEXT,
+    is_active BOOLEAN DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_admin_triggers_word ON admin_triggers(word);
+
 -- Индекс idx_users_not_blocked создаётся в run_migrations ПОСЛЕ ALTER TABLE:
 -- на старой БД колонки ещё нет, и CREATE INDEX в SCHEMA_SQL падает с
 -- "no such column: is_bot_blocked" уже на executescript.
@@ -322,6 +455,16 @@ CREATE TABLE IF NOT EXISTS bond_events (
     actor_id INTEGER NOT NULL REFERENCES admins(id),
     event TEXT NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS marriages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_a INTEGER NOT NULL REFERENCES admins(id),
+    user_b INTEGER NOT NULL REFERENCES admins(id),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'ended')),
+    request_chat_id INTEGER,
+    request_message_id INTEGER,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    ended_at DATETIME
 );
 CREATE INDEX IF NOT EXISTS idx_rp_actions_actor_date ON rp_actions(actor_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_rp_actions_target_date ON rp_actions(target_id, created_at);
@@ -359,6 +502,26 @@ CREATE TABLE IF NOT EXISTS bot_state (
     value TEXT NOT NULL,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 18. Кулдаун уведомлений о технических работах (SOS) по каждому пользователю.
+-- Хранится в SQLite, чтобы кулдаун переживал перезапуск бота.
+CREATE TABLE IF NOT EXISTS sos_cooldowns (
+    user_id INTEGER PRIMARY KEY,
+    last_notify INTEGER NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_sos_cooldowns_last_notify ON sos_cooldowns(last_notify);
+
+-- 19. Личный блокнот владельца (только ЛС, только owner). Содержимое
+-- намеренно не пишется в логи, аудит и экспорты: это личные данные.
+CREATE TABLE IF NOT EXISTS owner_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    content TEXT,
+    is_done BOOLEAN DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_owner_notes_owner ON owner_notes(owner_id, is_done, id DESC);
 """
 
 
@@ -419,7 +582,8 @@ _ALLOWED_PRAGMA_TABLES = {
     "admins",
     "admin_activity_log",
     "admin_duty_states",
-    "admin_mutes",
+        "admin_hotkeys",
+        "admin_mutes",
     "awards",
     "bond_events",
     "bonds",
@@ -431,14 +595,16 @@ _ALLOWED_PRAGMA_TABLES = {
         "inactive_ticket_prompts",
         "messages",
         "rp_actions",
-        "rest_registry",
-        "summons",
+                "rest_registry",
+                        "sos_cooldowns",
+                        "summons",
         "summons_recipients",
         "tickets",
         "ticket_shadow_watchers",
-        "users",
-        "warnings",
-    }
+                "users",
+                "warnings",
+                "whispers",
+            }
 
 
 async def _table_columns(conn: aiosqlite.Connection, table: str) -> set[str]:
@@ -462,22 +628,26 @@ async def _migrate_messages_media_types(conn: aiosqlite.Connection) -> None:
     if row is None:
         return
     old_sql = str(row[0] or "")
-    if "'voice'" in old_sql and "'sticker'" in old_sql:
+    target_check = (
+        "CHECK (kind IN ('text', 'photo', 'video', 'document', "
+        "'voice', 'sticker', 'animation', 'video_note'))"
+    )
+    if target_check in old_sql:
         return
 
-    old_check = "CHECK (kind IN ('text', 'photo', 'video', 'document'))"
-    if old_check not in old_sql:
+    # Поддерживаем и старую схему (только базовые типы), и схему,
+    # где уже добавлены voice/sticker, но ещё нет animation/video_note.
+    new_sql, replacements = re.subn(
+        r"CHECK \(kind IN \([^)]*\)\)",
+        target_check,
+        old_sql,
+        count=1,
+    )
+    if replacements != 1:
         logger.warning(
             "SHADOW: пропуск расширения messages.kind, неожиданный schema: %s",
             old_sql[:300],
         )
-        return
-
-    new_sql = old_sql.replace(
-        old_check,
-        "CHECK (kind IN ('text', 'photo', 'video', 'document', 'voice', 'sticker'))",
-    )
-    if new_sql == old_sql:
         return
 
     cursor = await conn.execute(
@@ -517,7 +687,7 @@ async def _migrate_messages_media_types(conn: aiosqlite.Connection) -> None:
         )
         await conn.execute("COMMIT")
         logger.info(
-            "SHADOW: messages.kind расширен до voice/sticker, сохранено сообщений: %s",
+            "SHADOW: messages.kind расширен до voice/sticker/animation/video_note, сохранено сообщений: %s",
             max_id,
         )
     except Exception:
@@ -701,10 +871,12 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
     """Аддитивные миграции существующей БД без пересоздания таблиц.
 
     - admins.is_active / categories.is_active (мягкая деактивация)
+    - admins.is_trainee / admins.approved_count (режим обучения)
+    - admins.dnd_until / admins.is_dnd_active (режим «Не беспокоить»)
     - messages.sender_tag_snapshot (исторический тег отправителя)
-        - расширение messages.kind до voice/sticker пересозданием таблицы с
-          сохранением данных, индексов и последовательности id
-        - уникальный индекс на display_tag после безопасной дедупликации
+    - расширение messages.kind до voice/sticker/animation/video_note
+      пересозданием таблицы с сохранением данных, индексов и последовательности id
+    - уникальный индекс на display_tag после безопасной дедупликации
     Старые сообщения не переписываются, кроме одноразового заполнения снимка
     текущим тегом до дедупликации.
     """
@@ -721,12 +893,28 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE admins ADD COLUMN telegram_username TEXT")
     if "inactive_count" not in await _table_columns(conn, "admins"):
         await conn.execute("ALTER TABLE admins ADD COLUMN inactive_count INTEGER DEFAULT 0")
+    admin_columns = await _table_columns(conn, "admins")
+    if "is_trainee" not in admin_columns:
+        await conn.execute("ALTER TABLE admins ADD COLUMN is_trainee BOOLEAN DEFAULT 0")
+    if "approved_count" not in admin_columns:
+        await conn.execute("ALTER TABLE admins ADD COLUMN approved_count INTEGER DEFAULT 0")
     if "created_at" not in await _table_columns(conn, "admins"):
         await conn.execute("ALTER TABLE admins ADD COLUMN created_at DATETIME")
+    admin_columns = await _table_columns(conn, "admins")
+    if "dnd_until" not in admin_columns:
+        await conn.execute("ALTER TABLE admins ADD COLUMN dnd_until DATETIME")
+    if "is_dnd_active" not in admin_columns:
+        await conn.execute("ALTER TABLE admins ADD COLUMN is_dnd_active BOOLEAN DEFAULT 0")
+    if "work_schedule" not in admin_columns:
+        await conn.execute("ALTER TABLE admins ADD COLUMN work_schedule TEXT")
     # Модерация: срок бана пользователя, причина закрытия тикета при бане.
     users_columns = await _table_columns(conn, "users")
     if users_columns and "ban_expires_at" not in users_columns:
         await conn.execute("ALTER TABLE users ADD COLUMN ban_expires_at DATETIME")
+    if users_columns and "first_name" not in users_columns:
+        await conn.execute("ALTER TABLE users ADD COLUMN first_name TEXT")
+    if users_columns and "last_name" not in users_columns:
+        await conn.execute("ALTER TABLE users ADD COLUMN last_name TEXT")
     tickets_columns = await _table_columns(conn, "tickets")
     if tickets_columns and "closed_reason" not in tickets_columns:
         await conn.execute("ALTER TABLE tickets ADD COLUMN closed_reason TEXT")
@@ -734,6 +922,22 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE tickets ADD COLUMN inactive_prompt_sent_at INTEGER")
     if tickets_columns and "inactive_snoozed_until" not in tickets_columns:
         await conn.execute("ALTER TABLE tickets ADD COLUMN inactive_snoozed_until INTEGER")
+    if tickets_columns and "priority" not in tickets_columns:
+        await conn.execute("ALTER TABLE tickets ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+    if tickets_columns:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tickets_priority_escalation "
+            "ON tickets(priority, status, assigned_admin_id, created_at)"
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ticket_priority_pings (
+                ticket_id INTEGER PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+                last_ping_at DATETIME,
+                ping_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
     await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS inactive_ticket_prompts (
@@ -942,6 +1146,15 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         "ON broadcast_recipients(status, retry_after_at)"
     )
     await _ensure_tickets_archive_table(conn)
+    # 2f. «Шепоты» с TTL: аддитивная колонка для существующих записей.
+    # CREATE TABLE IF NOT EXISTS в SCHEMA_SQL не меняет живую таблицу.
+    whisper_columns = await _table_columns(conn, "whispers")
+    if whisper_columns and "expires_at" not in whisper_columns:
+        await conn.execute("ALTER TABLE whispers ADD COLUMN expires_at REAL")
+    if whisper_columns:
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_whispers_expires ON whispers(expires_at)"
+        )
     await conn.execute(
         """
         CREATE TABLE IF NOT EXISTS mention_triggers (
@@ -955,6 +1168,23 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
     )
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_mention_triggers_tag ON mention_triggers(tag)"
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admin_triggers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            word TEXT NOT NULL UNIQUE,
+            trigger_type TEXT NOT NULL DEFAULT 'call_admin'
+                CHECK (trigger_type IN ('call_admin')),
+            target_tg_id INTEGER NOT NULL,
+            target_username TEXT,
+            is_active BOOLEAN DEFAULT 1,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_admin_triggers_word ON admin_triggers(word)"
     )
     await conn.execute(
         """
@@ -994,6 +1224,20 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
             actor_id INTEGER NOT NULL REFERENCES admins(id),
             event TEXT NOT NULL,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS marriages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_a INTEGER NOT NULL REFERENCES admins(id),
+            user_b INTEGER NOT NULL REFERENCES admins(id),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'active', 'ended')),
+            request_chat_id INTEGER,
+            request_message_id INTEGER,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            ended_at DATETIME
         )
         """
     )

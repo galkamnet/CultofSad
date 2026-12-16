@@ -13,9 +13,7 @@ class TicketCreation(StatesGroup):
 class OwnerPanel(StatesGroup):
     """Состояния inline-панели владельца."""
 
-    waiting_admin_tg_id = State()
-    waiting_admin_tag = State()
-    waiting_admin_role = State()
+    waiting_admin_username = State()
     waiting_new_tag = State()
     waiting_category_name = State()
     waiting_category_slug = State()
@@ -28,10 +26,44 @@ class OwnerStatsMenu(StatesGroup):
     menu = State()
 
 
+class ScheduleSetup(StatesGroup):
+    """Интерактивное расписание администратора (/set_schedule)."""
+
+    choosing_day = State()
+    waiting_intervals = State()
+
+
 class AdminPanelStates(StatesGroup):
     """Состояния панели обычного администратора."""
 
     waiting_reply_text = State()
+
+
+class AwardFlow(StatesGroup):
+    """Ввод причины награды после /award @user без текста."""
+
+    waiting_reason = State()
+
+
+class FeedbackStates(StatesGroup):
+    """Состояния опроса после закрытия тикета."""
+
+    waiting_comment = State()
+
+
+class ResourcesStates(StatesGroup):
+    """Состояния закрытой библиотеки ресурсов (/resources)."""
+
+    waiting_content = State()
+
+
+class HotkeyStates(StatesGroup):
+    """Состояния меню персональных горячих клавиш (/hotkeys, только ЛС)."""
+
+    waiting_trigger = State()
+    waiting_content = State()
+    editing_content = State()
+    editing_trigger = State()
 
 
 class BroadcastStates(StatesGroup):
@@ -60,3 +92,50 @@ class RestFlow(StatesGroup):
     edit_term = State()
     edit_both_reason = State()
     edit_both_term = State()
+
+
+class SearchFlow(StatesGroup):
+    """Состояния глобального поиска по переписке тикетов."""
+
+    waiting_keyword = State()
+
+
+class MeetingSetup(StatesGroup):
+    """Пошаговый ввод параметров совещания (ЛС инициатора)."""
+
+    waiting_topic = State()
+    waiting_time = State()
+
+
+class AnnouncementFlow(StatesGroup):
+    """Ввод текста объявления /announce."""
+
+    waiting_announce_text = State()
+
+
+class DashboardStates(StatesGroup):
+    """Единая панель управления в админ-группе («одно живое сообщение»).
+
+    FSM-ключ aiogram MemoryStorage — (chat_id, user_id), поэтому два админа
+    в одной группе работают в разных сессиях. Состояния ожидания Reply всегда
+    хранят panel_message_id, чтобы ввод принимался только ответом на панель.
+    """
+
+    main = State()
+    hotkey_list = State()
+    hotkey_new_trigger = State()
+    hotkey_new_content = State()
+    hotkey_edit_trigger = State()
+    hotkey_edit_content = State()
+    notes_list = State()
+    notes_new = State()
+    schedule_days = State()
+    schedule_intervals = State()
+    admin_add_username = State()
+    admin_role = State()
+    settings_value = State()
+    my_tag_new = State()
+    triggers_list = State()
+    trigger_new_word = State()
+    trigger_new_type = State()
+    trigger_new_target = State()
