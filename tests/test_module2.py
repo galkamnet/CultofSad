@@ -33,7 +33,8 @@ from handlers import (  # noqa: E402
 )
 from keyboards import categories_keyboard, ticket_card_keyboard  # noqa: E402
 from main import build_dispatcher  # noqa: E402
-from models import format_display_tag, is_valid_display_tag  # noqa: E402
+from models import format_display_tag, is_valid_display_tag
+from priority import build_escalation_message, format_mention  # noqa: E402
 from owner_handlers import IsOwnerFilter, _blocked_by_owner_protection, _format_admin_list  # noqa: E402
 from utils import _field  # noqa: E402
 
@@ -126,10 +127,23 @@ class TestPureHelpers(unittest.TestCase):
         self.assertIn("ticket:take:42", ticket_callbacks)
         self.assertIn("ticket:close:42", ticket_callbacks)
         self.assertIn("summons:create:42", ticket_callbacks)
+        self.assertIn("ticket:priority:42:0", ticket_callbacks)
+        self.assertIn("ticket:priority:42:1", ticket_callbacks)
+        self.assertIn("ticket:priority:42:2", ticket_callbacks)
 
         taken_kb = ticket_card_keyboard(42, taken=True)
         taken_callbacks = [btn.callback_data for row in taken_kb.inline_keyboard for btn in row]
-        self.assertEqual(taken_callbacks, ["ticket:close:42", "summons:create:42"])
+        self.assertEqual(
+            taken_callbacks[:3],
+            [
+                "ticket:priority:42:0",
+                "ticket:priority:42:1",
+                "ticket:priority:42:2",
+            ],
+        )
+        self.assertNotIn("ticket:take:42", taken_callbacks)
+        self.assertIn("ticket:close:42", taken_callbacks)
+        self.assertIn("summons:create:42", taken_callbacks)
 
     def test_display_tag_rules(self) -> None:
         valid = ["Призрак", "Владелец", "Техподдержка", "Support_01", "admin-2", "A", "a" * 30, "Ёлка", "Tag-1.2_3"]
@@ -197,24 +211,164 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
                 "public_ref": "t_abc12345",
                 "category_name": "Поддержка",
                 "user_tg_id": 999999,
-                "username": "secretname",
+                "user_first_name": "Анна",
+                "user_last_name": "Иванова",
             }
         )
         self.assertNotIn("999999", card)
-        self.assertNotIn("secretname", card)
+        self.assertNotIn("t_abc12345", card)
         self.assertNotIn("Пользователь:", card)
-        self.assertIn("Тикет t_abc12345", card)
+        self.assertIn("👤 <b>Анна Иванова</b> | Поддержка", card)
+        waiting_card = _ticket_card_text(
+            {
+                "public_ref": "t_abc12345",
+                "category_name": "Поддержка",
+                "status": "waiting_user",
+                "user_first_name": "Анна",
+            }
+        )
+        self.assertIn("Статус: 🟡 Ждёт ответа пользователя", waiting_card)
         assigned_card = _ticket_card_text(
             {
                 "public_ref": "t_abc12345",
                 "category_name": "Поддержка",
                 "status": "in_progress",
                 "assigned_admin_tag": "#Soul",
+                "user_first_name": "Игорь",
             }
         )
         self.assertIn("Взял в работу: #Soul", assigned_card)
-        self.assertIn("Статус: В работе", assigned_card)
+        self.assertIn("Статус: 🔵 В работе", assigned_card)
         self.assertNotIn("##Soul", assigned_card)
+        self.assertNotIn("t_abc12345", assigned_card)
+
+    def test_initial_card_uses_full_display_name(self) -> None:
+        from handlers._legacy import _display_full_name
+
+        card = _ticket_card_text(
+            {"public_ref": "t_initial", "category_name": "Поддержка"},
+            user_name=_display_full_name(
+                SimpleNamespace(first_name="Анна", last_name="Иванова")
+            ),
+        )
+        self.assertIn("👤 <b>Анна Иванова</b> | Поддержка", card)
+        self.assertNotIn("t_initial", card)
+
+    def test_ticket_card_uses_username_and_truncates_long_names(self) -> None:
+        by_username = _ticket_card_text(
+            {
+                "public_ref": "t_user",
+                "category_name": "Общение",
+                "user_username": "someone",
+            }
+        )
+        self.assertIn("👤 <b>someone</b> | Общение", by_username)
+        self.assertNotIn("t_user", by_username)
+
+        long_name = _ticket_card_text(
+            {
+                "public_ref": "t_long",
+                "category_name": "Поддержка",
+                "user_first_name": "А" * 40,
+            }
+        )
+        self.assertIn("А" * 17 + "...", long_name)
+        self.assertNotIn("А" * 40, long_name)
+
+        escaped = _ticket_card_text(
+            {
+                "public_ref": "t_html",
+                "category_name": "Поддержка",
+                "user_first_name": "<script>",
+            }
+        )
+        self.assertIn("&lt;script&gt;", escaped)
+        self.assertNotIn("<script>", escaped)
+
+    def test_ticket_card_priority_markup(self) -> None:
+        critical = _ticket_card_text(
+            {
+                "public_ref": "t_crit",
+                "priority": 2,
+                "status": "open",
+                "category_name": "Поддержка",
+                "user_first_name": "Анна",
+            }
+        )
+        self.assertNotIn("t_crit", critical)
+        self.assertIn("👤 <b>Анна</b> | Поддержка", critical)
+        self.assertIn("Приоритет: 🔴 Критический", critical)
+
+        elevated = _ticket_card_text(
+            {
+                "public_ref": "t_high",
+                "priority": 1,
+                "status": "open",
+                "category_name": "Общение",
+                "user_first_name": "Игорь",
+            }
+        )
+        self.assertNotIn("t_high", elevated)
+        self.assertIn("👤 <b>Игорь</b> | Общение", elevated)
+        self.assertIn("Приоритет: 🟡 Повышенный", elevated)
+
+        normal = _ticket_card_text(
+            {
+                "public_ref": "t_norm",
+                "priority": 0,
+                "status": "open",
+                "category_name": "Универсал",
+                "user_first_name": "Мария",
+            }
+        )
+        self.assertNotIn("t_norm", normal)
+        self.assertIn("👤 <b>Мария</b> | Универсал", normal)
+        self.assertNotIn("Приоритет:", normal)
+
+    def test_escalation_message_and_mention_escaping(self) -> None:
+        mention = format_mention({"tg_user_id": 123, "display_tag": "<Boss>"})
+        self.assertIn('tg://user?id=123', mention)
+        self.assertIn("&lt;Boss&gt;", mention)
+
+        text = build_escalation_message(
+            {
+                "public_ref": "t_abc",
+                "category_name": "Поддержка",
+                "user_first_name": "Анна",
+            },
+            [mention],
+        )
+        self.assertIn("Критический тикет 👤 Анна | Поддержка", text)
+        self.assertNotIn("#t_abc", text)
+        self.assertIn(mention, text)
+        self.assertIn("5 минут", text)
+
+    async def test_notify_assigned_admin_uses_human_headline(self) -> None:
+        from schedule_routing import notify_assigned_admin
+
+        class FakeBot:
+            def __init__(self) -> None:
+                self.messages: list[tuple[int, str]] = []
+
+            async def send_message(self, chat_id: int, text: str, **kwargs: object):
+                self.messages.append((int(chat_id), text))
+                return SimpleNamespace(message_id=len(self.messages))
+
+        bot = FakeBot()
+        admin = {"id": 1, "tg_user_id": 555, "display_tag": "#Soul"}
+        ticket = {
+            "id": 42,
+            "public_ref": "t_secret",
+            "priority": 0,
+            "category_name": "Поддержка",
+            "user_first_name": "Анна",
+            "user_last_name": "Иванова",
+        }
+        self.assertTrue(await notify_assigned_admin(bot, admin, ticket, reason="manual"))
+        text = bot.messages[0][1]
+        self.assertIn("🆕 👤 Анна Иванова | Поддержка", text)
+        self.assertNotIn("t_secret", text)
+        self.assertNotIn("<b>", text)
 
     async def test_try_mark_callback_processed(self) -> None:
         conn = FakeConn()
@@ -302,6 +456,21 @@ class TestSQLiteIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(closed)
         self.assertEqual(closed["status"], "closed")
         self.assertIsNotNone(closed["closed_at"])
+
+    async def test_ticket_card_uses_stored_user_name(self) -> None:
+        user = await repo.ensure_user(
+            self.conn, 111, first_name="Анна", last_name="Иванова"
+        )
+        category = await repo.get_category_by_slug(self.conn, "support")
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=category["id"]
+        )
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["user_first_name"], "Анна")
+        self.assertEqual(details["user_last_name"], "Иванова")
+        card = _ticket_card_text(details, category_name=details["category_name"])
+        self.assertIn("👤 <b>Анна Иванова</b> | Поддержка", card)
+        self.assertNotIn(ticket["public_ref"], card)
 
     async def test_seed_default_data_is_idempotent(self) -> None:
         seeded = await database.seed_default_data(self.conn)
@@ -608,6 +777,164 @@ class TestSQLiteIntegration(unittest.IsolatedAsyncioTestCase):
 
         details = await repo.get_ticket_details(self.conn, ticket["id"])
         self.assertEqual(details["category_name"], "Поддержка")
+
+    async def test_priority_crud_and_escalation_candidates(self) -> None:
+        support = await repo.get_category_by_slug(self.conn, "support")
+        user = await repo.ensure_user(self.conn, 111)
+        owner = await repo.create_admin(
+            self.conn, tg_user_id=555, display_tag="Owner", role="owner"
+        )
+        self.assertIsNotNone(owner)
+
+        ticket = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=support["id"]
+        )
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["priority"], 0)
+
+        updated = await repo.set_ticket_priority(self.conn, ticket["id"], 2)
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["priority"], 2)
+        details = await repo.get_ticket_details(self.conn, ticket["id"])
+        self.assertEqual(details["priority"], 2)
+
+        with self.assertRaises(ValueError):
+            await repo.set_ticket_priority(self.conn, ticket["id"], 3)
+
+        # Критический и без админа старше 5 минут — кандидат на пинг.
+        await self.conn.execute(
+            "UPDATE tickets SET created_at = datetime('now', '-10 minutes') WHERE id = ?",
+            (ticket["id"],),
+        )
+        await self.conn.commit()
+        candidates = await repo.get_priority_escalation_candidates(self.conn)
+        self.assertEqual([int(row["id"]) for row in candidates], [ticket["id"]])
+
+        # После пина повтор не должен приходить раньше чем через 5 минут.
+        await repo.record_priority_ping(self.conn, ticket["id"])
+        state = await repo.get_priority_ping_state(self.conn, ticket["id"])
+        self.assertEqual(int(state["ping_count"]), 1)
+        candidates_after = await repo.get_priority_escalation_candidates(self.conn)
+        self.assertNotIn(
+            ticket["id"], [int(row["id"]) for row in candidates_after]
+        )
+
+        # Назначенный тикет не пингуется, даже если старый.
+        second = await repo.create_ticket(
+            self.conn, user_id=user["id"], category_id=support["id"]
+        )
+        await repo.set_ticket_priority(self.conn, second["id"], 2)
+        await repo.assign_ticket(self.conn, second["id"], owner["id"])
+        await self.conn.execute(
+            "UPDATE tickets SET created_at = datetime('now', '-10 minutes') WHERE id = ?",
+            (second["id"],),
+        )
+        await self.conn.commit()
+        final_candidates = await repo.get_priority_escalation_candidates(self.conn)
+        self.assertNotIn(
+            second["id"], [int(row["id"]) for row in final_candidates]
+        )
+
+    async def test_escalation_admins_exclude_busy(self) -> None:
+        free = await repo.create_admin(
+            self.conn, tg_user_id=666, display_tag="Free", role="admin"
+        )
+        busy = await repo.create_admin(
+            self.conn, tg_user_id=777, display_tag="Busy", role="admin"
+        )
+        dnd = await repo.create_admin(
+            self.conn, tg_user_id=888, display_tag="Dnd", role="admin"
+        )
+        self.assertIsNotNone(free)
+        self.assertIsNotNone(busy)
+        self.assertIsNotNone(dnd)
+        await repo.set_admin_duty_status(self.conn, busy["id"], "busy")
+        await repo.set_dnd_mode(
+            self.conn, dnd["id"], datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        admins = await repo.get_escalation_admins(self.conn)
+        ids = {int(admin["id"]) for admin in admins}
+        self.assertIn(free["id"], ids)
+        self.assertNotIn(busy["id"], ids)
+        self.assertNotIn(dnd["id"], ids)
+
+    async def test_migration_adds_priority_to_existing_tickets(self) -> None:
+        old_path = Path(self.tmpdir) / "old_priority" / "bot.db"
+        old_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(old_path)
+        conn.row_factory = aiosqlite.Row
+        try:
+            await conn.executescript(
+                """
+                CREATE TABLE admins (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_user_id INTEGER UNIQUE NOT NULL,
+                    display_tag TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    is_on_vacation BOOLEAN DEFAULT 0,
+                    added_by_admin_id INTEGER,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_user_id INTEGER UNIQUE NOT NULL
+                );
+                CREATE TABLE categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    slug TEXT UNIQUE NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id INTEGER NOT NULL,
+                    sender_type TEXT NOT NULL,
+                    sender_admin_id INTEGER,
+                    tg_chat_id INTEGER NOT NULL,
+                    tg_message_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT
+                );
+                CREATE TABLE tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    public_ref TEXT UNIQUE NOT NULL,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    category_id INTEGER NOT NULL REFERENCES categories(id),
+                    status TEXT NOT NULL DEFAULT 'open',
+                    assigned_admin_id INTEGER,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    closed_at DATETIME
+                );
+                INSERT INTO users (tg_user_id) VALUES (111);
+                INSERT INTO categories (name, slug) VALUES ('Поддержка', 'support');
+                INSERT INTO tickets (public_ref, user_id, category_id)
+                VALUES ('t_old', 1, 1);
+                """
+            )
+            await conn.commit()
+
+            await database.run_migrations(conn)
+
+            columns = {
+                row[1]
+                for row in await (await conn.execute("PRAGMA table_info(tickets)")).fetchall()
+            }
+            self.assertIn("priority", columns)
+            user_columns = {
+                row[1]
+                for row in await (await conn.execute("PRAGMA table_info(users)")).fetchall()
+            }
+            self.assertIn("first_name", user_columns)
+            self.assertIn("last_name", user_columns)
+            row = await (
+                await conn.execute("SELECT priority FROM tickets WHERE id = 1")
+            ).fetchone()
+            self.assertEqual(row[0], 0)
+
+            updated = await repo.set_ticket_priority(conn, 1, 1)
+            self.assertEqual(updated["priority"], 1)
+        finally:
+            await conn.close()
 
     async def test_migration_additive_dedupes_tags_and_backfills_snapshot(self) -> None:
         old_path = Path(self.tmpdir) / "old" / "bot.db"

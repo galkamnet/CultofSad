@@ -63,43 +63,6 @@ class RPKnownFilter(BaseFilter):
         return normalized in ACTION_BY_ALIAS or normalized in RELATION_COMMANDS
 
 
-class RPUnknownFilter(BaseFilter):
-    """Матчит короткое неизвестное действие админа в ответе другому админу."""
-
-    async def __call__(self, message: Message) -> bool:
-        normalized = _normalized(getattr(message, "text", None))
-        if not normalized or normalized.startswith("/") or len(normalized.split()) > 4:
-            return False
-        if normalized in ACTION_BY_ALIAS or normalized in RELATION_COMMANDS:
-            return False
-        reply = getattr(message, "reply_to_message", None)
-        author = getattr(message, "from_user", None)
-        reply_author = getattr(reply, "from_user", None) if reply is not None else None
-        if author is None or reply_author is None or author.id == reply_author.id:
-            return False
-        try:
-            conn = get_conn()
-        except RuntimeError:
-            return False
-        actor = await repo.get_admin_by_tg_id(conn, author.id)
-        if actor is None or not _field(actor, "is_active", 1):
-            return False
-        target = await repo.get_admin_by_tg_id(conn, reply_author.id)
-        if target is None or _field(target, "id") == _field(actor, "id"):
-            return False
-        # Не перехватывать обычные ответы в тикетах: если reply ведёт в тикет — это не RP.
-        chat_type = str(getattr(message.chat, "type", "")).casefold()
-        if "group" in chat_type or "supergroup" in chat_type:
-            mapped = await repo.get_ticket_id_by_group_message(
-                conn,
-                group_chat_id=message.chat.id,
-                group_message_id=reply.message_id,
-            )
-            if mapped is not None:
-                return False
-        return True
-
-
 async def _active_admin(conn: Any, tg_user_id: int) -> Any | None:
     admin = await repo.get_admin_by_tg_id(conn, tg_user_id)
     if admin is None or not _field(admin, "is_active", 1):
@@ -436,6 +399,8 @@ async def rp_text_handler(message: Message, bot: Bot) -> None:
             message.from_user.id,
             username=getattr(message.from_user, "username", None),
             language=getattr(message.from_user, "language_code", None),
+            first_name=getattr(message.from_user, "first_name", None),
+            last_name=getattr(message.from_user, "last_name", None),
         )
     except Exception:
         logger.debug("Не удалось обновить профиль пользователя %s", message.from_user.id, exc_info=True)
@@ -495,12 +460,6 @@ async def rp_text_handler(message: Message, bot: Bot) -> None:
         return
 
     await _perform_action(bot, conn, actor=actor, target=target, entry=entry, chat_id=int(message.chat.id))
-
-
-@router.message(RPUnknownFilter())
-async def rp_unknown_handler(message: Message) -> None:
-    """Неизвестное короткое действие админа в ответе другому админу."""
-    await message.answer("Не знаю такого действия. Напиши /рп, чтобы увидеть список.")
 
 
 def _part_int(parts: list[str], index: int) -> int | None:

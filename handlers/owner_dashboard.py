@@ -41,6 +41,7 @@ import repositories as repo
 import runtime
 import security
 from config import OWNER_TIMEZONE, settings
+from dashboard_service import get_dashboard_data
 from database import get_conn
 from dnd_handlers import parse_dnd_duration
 from rewards import format_earned_rewards_block, format_reward_date
@@ -59,6 +60,20 @@ from utils import _field, parse_tg_username
 
 logger = logging.getLogger("dashboard")
 router = Router(name="dashboard")
+
+
+def deprecated(message: str):
+    """Помечает функцию/объект как устаревший, не удаляя код.
+
+    Используется для старых обработчиков, которые остаются ради
+    совместимости в течение ~2 недель после релиза.
+    """
+
+    def decorator(func):
+        func.__deprecated__ = message  # type: ignore[attr-defined]
+        return func
+
+    return decorator
 
 INPUT_TIMEOUT_SECONDS = 5 * 60
 PAGE_SIZE = 5
@@ -523,6 +538,43 @@ router.message.outer_middleware(DashboardTimeoutMiddleware())
 router.callback_query.outer_middleware(DashboardTimeoutMiddleware())
 
 
+class PanelScopeMiddleware(BaseMiddleware):
+    """Серверная проверка области: /panel и управление — только ЛС владельцу.
+
+    Админы (в т.ч. совладельцы) не должны открывать панель управления в ЛС
+    или на старых групповых сообщениях: /dashboard в группе — read-only.
+    """
+
+    async def __call__(self, handler, event, data):
+        callback = event if isinstance(event, CallbackQuery) else None
+        if callback is None or callback.from_user is None:
+            return await handler(event, data)
+        callback_data = callback.data or ""
+        # Панель/дашборд — только dash:/owner_note; групповое дашборд — dash:group:.
+        # Остальные модули (RP, help, тикеты, триггеры) не должны блокироваться
+        # проверкой прав панели: они обслуживают свои роутеры.
+        if callback_data.startswith("dash:group:"):
+            return await handler(event, data)
+        if not (callback_data.startswith("dash:") or callback_data.startswith("owner_note")):
+            return await handler(event, data)
+        admin = await repo.get_admin_by_tg_id(_conn(), callback.from_user.id)
+        if admin is None or not _field(admin, "is_active", 1):
+            await callback.answer("⛔ Доступ запрещён.", show_alert=True)
+            return None
+        if not _is_owner(admin):
+            await callback.answer("Используйте /dashboard в группе.", show_alert=True)
+            return None
+        if callback.message is not None and callback.message.chat.type != ChatType.PRIVATE:
+            await callback.answer(
+                "Управление доступно в ЛС: откройте /panel.", show_alert=True
+            )
+            return None
+        return await handler(event, data)
+
+
+router.callback_query.outer_middleware(PanelScopeMiddleware())
+
+
 # --- Тексты ----------------------------------------------------------------
 
 
@@ -584,15 +636,121 @@ def _private_keyboard(admin: Any) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+def _private_owner_panel_text(
+    data: Any, admin: Any, *, notice: str | None = None
+) -> str:
+    """Расширенная панель владельца в ЛС: сводка, реестр, заметки, настройки."""
+    import html as _html
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    def esc(value: object) -> str:
+        return _html.escape(str(value if value is not None else ""), quote=False)
+
+    def rest_ms(value: object) -> str:
+        if not value:
+            return "—"
+        try:
+            moment = datetime.fromtimestamp(int(value), tz=timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return "—"
+        return moment.astimezone(ZoneInfo(OWNER_TIMEZONE)).strftime("%d.%m %H:%M")
+
+    lines = ["👑 <b>ПАНЕЛЬ ВЛАДЕЛЬЦА</b>", ""]
+    if notice:
+        lines.extend([f"✅ {esc(notice)}", ""])
+    lines.append(
+        f"👤 {_display_mention(admin)} | Роль: Владелец | "
+        f"{_dnd_toggle_label(admin)} | "
+        f"🤖 Бот: {'⏸ Пауза (тех. работы)' if runtime.is_paused() else '🟢 Активен'}"
+    )
+    lines.extend(
+        [
+            "",
+            "📊 <b>Сводка:</b>",
+            f"• Открытых тикетов: {data.stats.get('open_tickets', 0)} "
+            f"({data.stats.get('critical_tickets', 0)} 🔴)",
+            f"• Админов в строю: {data.stats.get('in_service', 0)} "
+            f"(отдыхают {data.stats.get('resting', 0)}, DND {data.stats.get('dnd', 0)})",
+            f"• Мои активные тикеты: {data.my_active_tickets}",
+            f"• Заметок: {data.notes_total}",
+            "",
+            "🛌 <b>Реестр отдыха:</b>",
+            f"• Отдыхают: {len(data.rest_records)}",
+        ]
+    )
+    for entry in data.rest_records[:10]:
+        reason = esc(entry.reason)[:200]
+        lines.append(
+            f"• @{esc(entry.admin_name)} — до {rest_ms(entry.return_at)} MSK [{reason}]"
+        )
+    if len(data.rest_records) > 10:
+        lines.append(f"• …и ещё {len(data.rest_records) - 10}")
+    lines.extend(
+        [
+            "",
+            "🧰 <b>Настройки:</b> "
+            f"антиспам {settings.spam_max_tickets} тикетов / "
+            f"{settings.spam_window_minutes} мин · "
+            f"блокировка {settings.spam_block_duration_minutes} мин",
+            "",
+            "Выберите раздел:",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _private_owner_panel_keyboard(admin: Any) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        _button("🛌 Отдыхающие", "rest:list:0"),
+        _button("📒 Мои заметки", "owner_notes"),
+    )
+    builder.row(
+        _button("⚙️ Настройки", "dash:mgmt:settings"),
+        _button("📈 Статистика", "dash:project:stats"),
+    )
+    builder.row(_button("📊 Статистика админов", "dash:stats"))
+    builder.row(
+        _button("🔒 Безопасность", "dash:security"),
+        _button("💾 Создать бэкап", "dash:security:backup"),
+    )
+    builder.row(
+        _button("📜 Логи входов", "dash:security:logs"),
+        _button("🏷️ Сменить мой тег", "owner:my_tag"),
+    )
+    builder.row(
+        _button("🚨 SOS / Тишина", "owner:sos_stop"),
+        _button("▶️ Запустить", "owner:sos_start"),
+    )
+    builder.row(
+        _button("👥 Добавить админа", "dash:mgmt:add"),
+        _button("📝 Шаблоны", "dash:hk:list:0"),
+    )
+    builder.row(
+        _button("⚡️ Триггеры", "owner:triggers"),
+        _button("ℹ️ О боте", "owner:about"),
+    )
+    builder.row(_button("🔄 Обновить", "dash:menu"))
+    return builder.as_markup()
+
+
 async def render_owner_dashboard(
     chat_type: str, admin: Any, *, notice: str | None = None
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Единый адаптивный рендер панели.
 
-    ЛС -> личный кабинет владельца (безопасность, бэкапы, заметки, тег).
-    Группа/супергруппа -> системная панель с статистикой и управлением.
+    ЛС + владелец -> расширенная панель (сводка, реестр, заметки, настройки).
+    ЛС + админ -> устаревший личный кабинет (совместимость, deprecated).
+    Группа -> системная панель (для старого /dashboard; новая группа — group_dashboard).
     """
     if chat_type == ChatType.PRIVATE:
+        if _is_owner(admin):
+            data = await get_dashboard_data(int(admin["tg_user_id"]), "private")
+            return (
+                _private_owner_panel_text(data, admin, notice=notice),
+                _private_owner_panel_keyboard(admin),
+            )
         return _private_cabinet_text(admin, notice=notice), _private_keyboard(admin)
     stats = await _system_stats(get_conn())
     return _group_text(admin, notice=notice, stats=stats), _main_keyboard(admin, private=False)
@@ -1509,15 +1667,30 @@ async def _avg_first_response(admin_id: int, period: str) -> float | None:
 # --- /dashboard и навигация --------------------------------------------------
 
 
-@router.message(Command("dashboard", "panel"))
-async def cmd_dashboard(message: Message, state: FSMContext, bot: Bot) -> None:
-    """Открывает (или обновляет) единую панель вызывающего админа."""
-    if message.from_user is None:
+@router.message(Command("panel"))
+async def cmd_panel(message: Message, state: FSMContext, bot: Bot) -> None:
+    """/panel — только ЛС владельца. Админ в ЛС получает подсказку /dashboard.
+
+    Старая логика /panel (личный кабинет) помечена @deprecated и остаётся
+    в коде как fallback; новый вход использует расширенную панель.
+    """
+    if message.chat.type != ChatType.PRIVATE:
+        await message.answer("Эта команда доступна только в личных сообщениях.")
         return
+
     admin = await repo.get_admin_by_tg_id(_conn(), message.from_user.id)
     if admin is None or not _field(admin, "is_active", 1):
-        _log_login(message, success=False)
+        _log_login(message, success=False, detail="/panel")
+        await message.answer("Эта команда доступна только владельцу.")
         return
+    if not _is_owner(admin):
+        _log_login(message, success=False, detail="/panel")
+        await message.answer("Используйте /dashboard в группе.")
+        return
+
+    logger.info(
+        "[PANEL] deprecated /panel: extended owner panel, admin_id=%s", admin["id"]
+    )
     await _delete_message(message)
     await _start_panel(message, state, bot, admin)
 

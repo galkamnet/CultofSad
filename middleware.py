@@ -43,3 +43,41 @@ class IsAdminCommandAllowed(BaseFilter):
             and _field(admin, "role") in ADMIN_ROLES
             and _field(admin, "is_active", 1)
         )
+
+
+class IsModerator(IsAdminCommandAllowed):
+    """Активный админ/совладелец/владелец (включая стажёра)."""
+
+
+class HasModerationRights(IsModerator):
+    """Админ без стажёрского флага — может выполнять модерацию."""
+
+    async def __call__(self, event: Union[Message, CallbackQuery]) -> bool:
+        if not await super().__call__(event):
+            return False
+        user = getattr(event, "from_user", None)
+        if user is None:
+            return False
+        try:
+            conn = get_conn()
+        except RuntimeError:
+            return False
+        admin = await repo.get_admin_by_tg_id(conn, user.id)
+        return bool(admin is not None and not _field(admin, "is_trainee", 0))
+
+
+class LacksModerationRights(IsModerator):
+    """Стажёр (is_trainee=1) — получает отказ, но не выполняет модерацию."""
+
+    async def __call__(self, event: Union[Message, CallbackQuery]) -> bool:
+        if not await super().__call__(event):
+            return False
+        user = getattr(event, "from_user", None)
+        if user is None:
+            return False
+        try:
+            conn = get_conn()
+        except RuntimeError:
+            return False
+        admin = await repo.get_admin_by_tg_id(conn, user.id)
+        return bool(admin is not None and _field(admin, "is_trainee", 0))

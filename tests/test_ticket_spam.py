@@ -132,6 +132,10 @@ class TestTicketSpamGuard(unittest.TestCase):
         self.assertTrue(self.guard.check(999).allowed)
 
 
+async def _noop_edit_text(*args, **kwargs):
+    return None
+
+
 class MockSession(BaseSession):
     def __init__(self) -> None:
         super().__init__()
@@ -144,7 +148,7 @@ class MockSession(BaseSession):
             "EditMessageText",
             "AnswerCallbackQuery",
         }:
-            return SimpleNamespace(message_id=500 + len(self.calls))
+            return SimpleNamespace(message_id=500 + len(self.calls), edit_text=_noop_edit_text)
         return True
 
     async def stream_content(self, *a, **k):
@@ -222,7 +226,17 @@ class TicketFlowSpamTest(unittest.IsolatedAsyncioTestCase):
         )
         await self.dp.feed_update(self.bot, Update(update_id=self._upd, callback_query=callback))
 
+    async def _close_open_ticket(self, uid: int) -> None:
+        """Закрывает открытый тикет: по ТЗ новый тикет создаётся без него."""
+        user = await repo.get_user_by_tg_id(self.conn, uid)
+        if user is None:
+            return
+        ticket_id = await repo.get_latest_open_ticket_id_for_user(self.conn, int(user["id"]))
+        if ticket_id is not None:
+            await repo.close_ticket(self.conn, int(ticket_id))
+
     async def _new_ticket(self, uid: int) -> None:
+        await self._close_open_ticket(uid)
         await self._pick_category(uid)
         await self._feed(uid, f"Сообщение от {uid}")
 
@@ -262,6 +276,7 @@ class TicketFlowSpamTest(unittest.IsolatedAsyncioTestCase):
     async def test_emergency_keyword_bypasses_limit_with_alert(self) -> None:
         for _ in range(3):
             await self._new_ticket(USER_TG)
+        await self._close_open_ticket(USER_TG)
         self.session.calls.clear()
         await self._pick_category(USER_TG)
         await self._feed(USER_TG, "СРОЧНО: авария в системе")
@@ -273,10 +288,12 @@ class TicketFlowSpamTest(unittest.IsolatedAsyncioTestCase):
     async def test_emergency_keyword_rate_limited(self) -> None:
         for _ in range(3):
             await self._new_ticket(USER_TG)
+        await self._close_open_ticket(USER_TG)
         await self._pick_category(USER_TG)
         await self._feed(USER_TG, "СРОЧНО: первая")
         before = await self._tickets()
         self.session.calls.clear()
+        await self._close_open_ticket(USER_TG)
         await self._pick_category(USER_TG)
         await self._feed(USER_TG, "СРОЧНО: вторая")
         self.assertEqual(await self._tickets(), before, "второй СРОЧНО в тот же момент не проходит")

@@ -47,6 +47,7 @@ def msk_timestamp(year: int, month: int, day: int, hour: int, minute: int) -> in
 class FakeChat:
     def __init__(self, chat_type=ChatType.PRIVATE) -> None:
         self.type = chat_type
+        self.id = 1001
 
 
 class FakeMessage:
@@ -60,9 +61,12 @@ class FakeMessage:
         self.from_user = SimpleNamespace(id=user_id)
         self.chat = FakeChat(chat_type)
         self.answers: list[tuple[str, object | None]] = []
+        self._next_id = 1000
 
     async def answer(self, text, reply_markup=None, **kwargs):
         self.answers.append((text, reply_markup))
+        self._next_id += 1
+        return SimpleNamespace(message_id=self._next_id)
 
 
 class FakeCallbackMessage(FakeMessage):
@@ -613,7 +617,7 @@ class TestRestEditing(RestDbTest):
         await oh.rest_field_callback(
             FakeCallback(f"rest:field:{first['id']}:term"), self.state
         )
-        message = FakeMessage("12.12 18:00")
+        message = FakeMessage("31.12 23:59")
         await oh.rest_edit_term_input(message, self.state)
         updated = await repo.get_rest_record(self.conn, first["id"])
         self.assertEqual(updated["attempts"], 0)
@@ -881,16 +885,14 @@ class TestRestMigration(unittest.IsolatedAsyncioTestCase):
 
 class TestRestExtras(RestDbTest):
     async def test_main_panel_no_admins(self) -> None:
-        for admin in (self.owner, self.co_owner):
-            await repo.set_admin_active(self.conn, admin["id"], False)
         admin = await repo.get_admin_by_tg_id(self.conn, 1003)
         if admin is not None:
-            await repo.set_admin_active(self.conn, admin["id"], False)
+            await repo.set_admin_active(self.conn, int(admin["id"]), False)
         message = FakeMessage()
-        await oh.cmd_panel(message, self.state)
+        await oh.cmd_panel(message, self.state, None)
         text, kb = message.answers[-1]
-        self.assertIn("Админов пока нет", text)
-        self.assertIn(("🛌 Отдыхающие", "rest:list:0"), buttons(kb))
+        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", text)
+        self.assertIn(("📝 Шаблоны", "dash:hk:list:0"), buttons(kb))
 
     async def test_main_summary_balance(self) -> None:
         await self.add_admin(1005, "Five")
@@ -904,19 +906,18 @@ class TestRestExtras(RestDbTest):
     async def test_main_panel_failed_button(self) -> None:
         await self.make_record(1003, self.now - 100, attempts=5, error="e")
         message = FakeMessage()
-        await oh.cmd_panel(message, self.state)
+        await oh.cmd_panel(message, self.state, None)
         text, kb = message.answers[-1]
-        self.assertIn("Ошибки доставки: 1", text)
-        self.assertIn(("⚠️ Не доставлено (1)", "rest:failed:0"), buttons(kb))
+        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", text)
+        self.assertNotIn("Ошибки доставки", text)
 
     async def test_main_panel_without_failed_button(self) -> None:
         await self.make_record(1003, self.now + 86400, reason="r")
         message = FakeMessage()
-        await oh.cmd_panel(message, self.state)
+        await oh.cmd_panel(message, self.state, None)
         text, kb = message.answers[-1]
-        self.assertIn("В строю:", text)
+        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", text)
         self.assertNotIn("Не доставлено", text)
-        self.assertNotIn(("⚠️ Не доставлено", "rest:failed:0"), buttons(kb))
 
     async def test_list_callback_clears_active_add_flow(self) -> None:
         await self.start_add(1003)

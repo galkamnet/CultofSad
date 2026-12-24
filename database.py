@@ -230,7 +230,7 @@ CREATE TABLE IF NOT EXISTS inactive_ticket_prompts (
     PRIMARY KEY (ticket_id, chat_id)
 );
 
--- 8. Варны (Админы)
+-- 8. Варны (Админы) — legacy-таблица для ЛС-команды /warn админов.
 CREATE TABLE IF NOT EXISTS warnings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     admin_id INTEGER NOT NULL REFERENCES admins(id),
@@ -240,6 +240,18 @@ CREATE TABLE IF NOT EXISTS warnings (
     is_permanent BOOLEAN DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 8b. Публичные варны пользователей (/warn /unwarn в группах).
+-- Отдельная таблица: warnings занята legacy-предупреждениями админов.
+CREATE TABLE IF NOT EXISTS user_warnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,       -- Telegram ID пользователя
+    admin_id INTEGER NOT NULL,      -- Telegram ID того, кто выдал
+    reason TEXT NOT NULL,
+    expires_at INTEGER,             -- unix timestamp окончания действия; NULL — навсегда
+    created_at INTEGER NOT NULL     -- unix timestamp
+);
+CREATE INDEX IF NOT EXISTS idx_user_warnings_user_id ON user_warnings(user_id);
 
 -- 9. Награды (Админы)
 CREATE TABLE IF NOT EXISTS awards (
@@ -602,8 +614,9 @@ _ALLOWED_PRAGMA_TABLES = {
         "tickets",
         "ticket_shadow_watchers",
                 "users",
-                "warnings",
-                "whispers",
+                                "warnings",
+                                "user_warnings",
+                                "whispers",
             }
 
 
@@ -907,7 +920,10 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE admins ADD COLUMN is_dnd_active BOOLEAN DEFAULT 0")
     if "work_schedule" not in admin_columns:
         await conn.execute("ALTER TABLE admins ADD COLUMN work_schedule TEXT")
-    # Модерация: срок бана пользователя, причина закрытия тикета при бане.
+    # Модерация: срок варна, причина закрытия тикета при бане.
+    user_warnings_columns = await _table_columns(conn, "user_warnings")
+    if "expires_at" not in user_warnings_columns:
+        await conn.execute("ALTER TABLE user_warnings ADD COLUMN expires_at INTEGER")
     users_columns = await _table_columns(conn, "users")
     if users_columns and "ban_expires_at" not in users_columns:
         await conn.execute("ALTER TABLE users ADD COLUMN ban_expires_at DATETIME")

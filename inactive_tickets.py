@@ -290,6 +290,7 @@ async def update_ticket_card(bot: Bot, conn, ticket) -> None:
             message_id=int(_field(card, "tg_group_message_id")),
             text=card_text,
             reply_markup=None,
+            parse_mode="HTML",
         )
     except TelegramAPIError:
         logger.warning(

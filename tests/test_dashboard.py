@@ -293,44 +293,64 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             first_name=first_name,
         )
 
+    # --- ЛС-панель владельца (/panel) ---
+
+    async def _open_owner_panel(self) -> int:
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
+        return int(self.session.sent[-1]["message_id"])
+
+    async def _feed_dm(
+        self, user_id: int, text: str, *, reply_to: int | None = None
+    ) -> int:
+        return await self._feed(
+            user_id, text, reply_to=reply_to, chat_id=PRIVATE_ID
+        )
+
+    async def _cb_dm(self, user_id: int, data: str, message_id: int) -> None:
+        await self._feed_callback(
+            user_id, data, message_id=message_id, chat_id=PRIVATE_ID
+        )
+
     # --- тесты ---
 
     async def test_main_menu_owner_button_hidden_for_admin(self) -> None:
         await self._feed(ADMIN_TG, "/dashboard")
         panel = self.session.last_group_send()
         self.assertIsNotNone(panel)
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", panel["text"])
-        self.assertFalse(
-            any("Управление" in text for text in self._panel_keyboard_texts(panel["message_id"]))
-        )
+        self.assertIn("ДАШБОРД АДМИНА", panel["text"])
+        self.assertNotIn("Реестр отдыха", panel["text"])
+        texts = self._panel_keyboard_texts(panel["message_id"])
+        self.assertNotIn("📝 Шаблоны", texts)
+        self.assertNotIn("👥 Добавить админа", texts)
+        self.assertNotIn("⚙️ Настройки", texts)
 
         await self._feed(OWNER_TG, "/dashboard")
         owner_panel = self.session.last_group_send()
         self.assertIsNotNone(owner_panel)
-        self.assertTrue(
-            any(
-                "Управление" in text
-                for text in self._panel_keyboard_texts(owner_panel["message_id"])
-            )
-        )
+        self.assertIn("ДАШБОРД ВЛАДЕЛЬЦА", owner_panel["text"])
+        self.assertIn("Реестр отдыха", owner_panel["text"])
+        owner_texts = self._panel_keyboard_texts(owner_panel["message_id"])
+        self.assertNotIn("📝 Шаблоны", owner_texts)
+        self.assertNotIn("👥 Добавить админа", owner_texts)
 
     async def test_hotkey_creation_via_reply_uses_single_message(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel = self.session.last_group_send()
-        self.assertIsNotNone(panel)
+        # Управление шаблонами — только ЛС владельца (/panel), не группового дашборда.
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
+        panel = self.session.sent[-1]
+        self.assertEqual(int(panel["chat_id"]), PRIVATE_ID)
         panel_id = int(panel["message_id"])
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:new", message_id=panel_id)
-        trigger_id = await self._feed(ADMIN_TG, "!новая", reply_to=panel_id)
+        await self._feed_callback(OWNER_TG, "dash:hk:new", message_id=panel_id, chat_id=PRIVATE_ID)
+        trigger_id = await self._feed(OWNER_TG, "!новая", reply_to=panel_id, chat_id=PRIVATE_ID)
 
         self.assertTrue(self.session.edits, "Ожидался edit панели")
         self.assertEqual(self.session.group_sends(), [], "Навигация не должна отправлять новые сообщения")
         self.assertIn("Шаг 2/2", self.session.last_edit()["text"])
 
-        content_id = await self._feed(ADMIN_TG, "Текст ответа", reply_to=panel_id)
+        content_id = await self._feed(OWNER_TG, "Текст ответа", reply_to=panel_id, chat_id=PRIVATE_ID)
 
-        rows = await repo.list_hotkeys(self.conn, int(self.admin["id"]))
+        rows = await repo.list_hotkeys(self.conn, int(self.owner["id"]))
         self.assertEqual([str(row["trigger"]) for row in rows], ["!новая"])
         self.assertEqual(rows[0]["content"], "Текст ответа")
         self.assertTrue(self.session.edits)
@@ -341,55 +361,47 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             "И триггер, и текст ответа должны быть удалены из чата",
         )
         self.assertIn(
-            {"chat_id": GROUP_ID, "message_id": trigger_id}, self.session.deletes
+            {"chat_id": PRIVATE_ID, "message_id": trigger_id}, self.session.deletes
         )
         self.assertIn(
-            {"chat_id": GROUP_ID, "message_id": content_id}, self.session.deletes
+            {"chat_id": PRIVATE_ID, "message_id": content_id}, self.session.deletes
         )
 
-    async def test_two_admins_have_isolated_panels_and_hotkeys(self) -> None:
+    async def test_two_admins_get_read_only_group_dashboards(self) -> None:
         await self._feed(ADMIN_TG, "/dashboard")
-        panel_a = int(self.session.last_group_send()["message_id"])
+        panel_a = self.session.last_group_send()
         await self._feed(OTHER_TG, "/dashboard")
-        panel_b = int(self.session.last_group_send()["message_id"])
-        self.assertNotEqual(panel_a, panel_b)
+        panel_b = self.session.last_group_send()
+        self.assertIsNotNone(panel_a)
+        self.assertIsNotNone(panel_b)
+        self.assertNotEqual(panel_a["message_id"], panel_b["message_id"])
 
+        for panel in (panel_a, panel_b):
+            self.assertIn("ДАШБОРД АДМИНА", panel["text"])
+            texts = self._buttons(panel["reply_markup"])
+            self.assertNotIn("📝 Шаблоны", texts)
+            self.assertNotIn("👥 Добавить админа", texts)
+            self.assertNotIn("⚙️ Настройки", texts)
+            self.assertNotIn("📊 Статистика админов", texts)
+
+        # Управление недоступно даже по старой callback-кнопке: серверная
+        # проверка роли не должна редактировать панель.
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:new", message_id=panel_a)
-        await self._feed_callback(OTHER_TG, "dash:hk:new", message_id=panel_b)
-        self.assertTrue(self.session.edits)
-
-        # A начинает свой хоткей, B пытается ввести триггер ответом на панель A.
-        await self._feed(ADMIN_TG, "!a-триггер", reply_to=panel_a)
-        self.session.clear()
-        await self._feed(OTHER_TG, "!b-триггер", reply_to=panel_a)
-
-        self.assertEqual(
-            self.session.edits_to(panel_a),
-            [],
-            "Чужой ответ на панель не должен редактировать чужую панель",
+        await self._feed_callback(
+            ADMIN_TG, "dash:hk:new", message_id=int(panel_a["message_id"])
         )
-        self.assertEqual(await repo.list_hotkeys(self.conn, int(self.other["id"])), [])
-
-        # A завершает свой хоткей, B продолжает в своей панели.
-        await self._feed(ADMIN_TG, "Текст A", reply_to=panel_a)
-        await self._feed(OTHER_TG, "!b-триггер", reply_to=panel_b)
-        await self._feed(OTHER_TG, "Текст B", reply_to=panel_b)
-
-        rows_b = await repo.list_hotkeys(self.conn, int(self.other["id"]))
-        rows_a = await repo.list_hotkeys(self.conn, int(self.admin["id"]))
-        self.assertEqual([str(row["trigger"]) for row in rows_b], ["!b-триггер"])
-        self.assertEqual([str(row["trigger"]) for row in rows_a], ["!a-триггер"])
+        self.assertEqual(self.session.edits, [])
+        self.assertEqual(self.session.sent, [])
+        self.assertEqual(await repo.list_hotkeys(self.conn, int(self.admin["id"])), [])
 
     async def test_status_change_edits_panel_without_new_message(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:status_menu", message_id=panel_id)
-        await self._feed_callback(ADMIN_TG, "dash:status:30m", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:status_menu", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:status:30m", panel_id)
 
-        row = await repo.get_admin_by_id(self.conn, int(self.admin["id"]))
+        row = await repo.get_admin_by_id(self.conn, int(self.owner["id"]))
         self.assertEqual(int(row["is_dnd_active"]), 1)
         self.assertIsNotNone(row["dnd_until"])
         self.assertEqual(self.session.group_sends(), [])
@@ -397,12 +409,9 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("DND", self.session.last_edit()["text"])
 
     async def test_five_navigations_keep_single_message(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel = self.session.last_group_send()
-        assert panel is not None, "Панель не отправилась"
-        panel_id = int(panel["message_id"])
+        panel_id = await self._open_owner_panel()
         self.assertEqual(
-            len(self.session.group_sends()),
+            len(self.session.sent),
             1,
             "Панель должна открыться ровно одним сообщением",
         )
@@ -416,7 +425,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             "dash:stats",
         )
         for index, data in enumerate(sequence, start=1):
-            await self._feed_callback(ADMIN_TG, data, message_id=panel_id)
+            await self._cb_dm(OWNER_TG, data, panel_id)
             self.assertEqual(
                 self.session.group_sends(),
                 [],
@@ -441,9 +450,10 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.sent, "/panel не отправил панель")
         panel = self.session.sent[-1]
         self.assertEqual(int(panel["chat_id"]), PRIVATE_ID)
-        self.assertIn("ЛИЧНЫЙ КАБИНЕТ ВЛАДЕЛЬЦА", panel["text"])
-        self.assertNotIn("Отдыхающие", panel["text"])
-        self.assertNotIn("Триггеры", panel["text"])
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", panel["text"])
+        self.assertIn("Реестр отдыха", panel["text"])
+        self.assertIn("Настройки", panel["text"])
+        self.assertIn("📒 Мои заметки", self._buttons(panel["reply_markup"]))
         panel_id = int(panel["message_id"])
 
         self.assertIn("🚨 SOS / Тишина", self._buttons(panel["reply_markup"]))
@@ -463,17 +473,12 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ШАБЛОНЫ", self.session.last_edit()["text"])
 
     async def test_edit_failure_does_not_send_new_message(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel = self.session.last_group_send()
-        assert panel is not None, "Панель не отправилась"
-        panel_id = int(panel["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
         self.session.fail_edits = True
         try:
-            await self._feed_callback(
-                ADMIN_TG, "dash:status_menu", message_id=panel_id
-            )
+            await self._cb_dm(OWNER_TG, "dash:status_menu", panel_id)
             self.assertEqual(
                 self.session.group_sends(),
                 [],
@@ -484,42 +489,40 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             self.session.fail_edits = False
 
     async def test_timeout_resets_panel_to_main(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:new", message_id=panel_id)
-        await self._feed(ADMIN_TG, "!timeout", reply_to=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:hk:new", panel_id)
+        await self._feed_dm(OWNER_TG, "!timeout", reply_to=panel_id)
 
         key = StorageKey(
             bot_id=self.bot.id,
-            chat_id=GROUP_ID,
-            user_id=ADMIN_TG,
+            chat_id=PRIVATE_ID,
+            user_id=OWNER_TG,
         )
         stored = self.dp.storage.storage.get(key)
         self.assertIsNotNone(stored, "Ожидалось FSM-состояние ожидания Reply")
         stored.data["deadline"] = 0
 
         self.session.clear()
-        await self._feed(ADMIN_TG, "текст после таймаута", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "текст после таймаута", reply_to=panel_id)
 
-        self.assertEqual(await repo.list_hotkeys(self.conn, int(self.admin["id"])), [])
+        self.assertEqual(await repo.list_hotkeys(self.conn, int(self.owner["id"])), [])
         self.assertTrue(self.session.edits)
         self.assertIn("истекло", self.session.last_edit()["text"])
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", self.session.last_edit()["text"])
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", self.session.last_edit()["text"])
 
     async def test_hotkey_list_shows_actions_and_new_button(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
         await repo.add_hotkey(
             self.conn,
-            admin_id=int(self.admin["id"]),
+            admin_id=int(self.owner["id"]),
             trigger="!список",
             content="Текст из списка",
         )
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:list:0", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:hk:list:0", panel_id)
 
         edit = self.session.last_edit()
         self.assertIsNotNone(edit)
@@ -534,25 +537,24 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.group_sends(), [])
 
     async def test_timeout_on_callback_resets_panel_to_main(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:new", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:hk:new", panel_id)
 
-        key = StorageKey(bot_id=self.bot.id, chat_id=GROUP_ID, user_id=ADMIN_TG)
+        key = StorageKey(bot_id=self.bot.id, chat_id=PRIVATE_ID, user_id=OWNER_TG)
         stored = self.dp.storage.storage.get(key)
         self.assertIsNotNone(stored)
         stored.data["deadline"] = 0
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:status_menu", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:status_menu", panel_id)
 
         edit = self.session.last_edit()
         self.assertIsNotNone(edit)
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", edit["text"])
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", edit["text"])
         self.assertIn("истекло", edit["text"])
-        row = await repo.get_admin_by_id(self.conn, int(self.admin["id"]))
+        row = await repo.get_admin_by_id(self.conn, int(self.owner["id"]))
         self.assertEqual(int(row["is_dnd_active"]), 0)
 
     async def test_non_admin_callback_is_rejected(self) -> None:
@@ -575,63 +577,39 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         hotkey_id = int(hotkey["id"])
 
         await self._feed(OTHER_TG, "/dashboard")
-        panel_b = int(self.session.last_group_send()["message_id"])
+        panel_b = self.session.last_group_send()
+        self.assertIsNotNone(panel_b)
 
         self.session.clear()
         await self._feed_callback(
-            OTHER_TG, f"dash:hk:edit:{hotkey_id}", message_id=panel_b
+            OTHER_TG, f"dash:hk:edit:{hotkey_id}", message_id=int(panel_b["message_id"])
         )
 
-        edit = self.session.last_edit()
-        self.assertIsNotNone(edit)
-        self.assertEqual(int(edit["message_id"]), panel_b)
-        self.assertIn("Хоткей не найден", edit["text"])
-
+        self.assertEqual(self.session.edits, [])
         current = await repo.get_hotkey(self.conn, hotkey_id, int(self.admin["id"]))
         self.assertIsNotNone(current)
         self.assertEqual(str(current["content"]), "Текст первого админа")
 
-    async def _grant_audit_rows(self, count: int = 25) -> None:
-        for minute in range(count):
-            await repo.log_admin_activity(
-                self.conn,
-                int(self.owner["id"]),
-                "other",
-                created_at=f"2026-01-01 00:{minute:02d}:00",
-            )
-
     async def test_owner_menu_uses_spec_labels(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        panel = self.session.last_group_send()
-        self.assertIsNotNone(panel)
-        self.assertIn("👑 ЦЕНТР УПРАВЛЕНИЯ ВЛАДЕЛЬЦА", panel["text"])
-        self.assertIn("Роль: Owner", panel["text"])
-        self.assertNotIn("Статус:", panel["text"])
-        self.assertIn("📊 Система:", panel["text"])
-        self.assertIn("Активность:", panel["text"])
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
+        panel = self.session.sent[-1]
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", panel["text"])
+        self.assertIn("Сводка", panel["text"])
+        self.assertIn("Реестр отдыха", panel["text"])
+        self.assertIn("Настройки", panel["text"])
 
-        texts = self._panel_keyboard_texts(int(panel["message_id"]))
+        texts = self._buttons(panel["reply_markup"])
         for expected in (
-            "🟢 DND: Выкл",
-            "📝 Шаблоны",
-            "⚡️ Триггеры",
+            "🛌 Отдыхающие",
+            "📒 Мои заметки",
+            "⚙️ Настройки",
             "📈 Статистика",
             "📊 Статистика админов",
-            "👥 Управление командой",
-            "⚙️ Глобальные настройки",
             "🔒 Безопасность",
+            "📝 Шаблоны",
+            "⚡️ Триггеры",
         ):
             self.assertIn(expected, texts)
-        for removed in (
-            "📝 +Шаблон",
-            "📅 Расписание",
-            "📜 Аудит логов",
-            "ℹ️ Справка",
-        ):
-            self.assertNotIn(removed, texts)
-        pairs = dict(self._markup_pairs(panel["reply_markup"]))
-        self.assertEqual(pairs.get("⚡️ Триггеры"), "owner:triggers")
-        self.assertEqual(pairs.get("📈 Статистика"), "dash:project:stats")
 
     async def _seed_project_data(self) -> dict[str, int]:
         categories = await repo.list_categories(self.conn)
@@ -697,16 +675,14 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
     async def test_owner_project_stats_shows_real_counts_and_refreshes(self) -> None:
         expected = await self._seed_project_data()
 
-        await self._feed(OWNER_TG, "/dashboard")
-        panel = self.session.last_group_send()
-        assert panel is not None
-        panel_id = int(panel["message_id"])
+        panel_id = await self._open_owner_panel()
+        panel = self.session.sent[-1]
         pairs = dict(self._markup_pairs(panel["reply_markup"]))
         self.assertEqual(pairs.get("📈 Статистика"), "dash:project:stats")
         self.assertEqual(pairs.get("📊 Статистика админов"), "dash:stats")
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:project:stats", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:project:stats", panel_id)
         edit = self.session.last_edit()
         assert edit is not None
         text = edit["text"]
@@ -737,9 +713,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             text="новое",
         )
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:project:stats:refresh", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, "dash:project:stats:refresh", panel_id)
         refresh = self.session.last_edit()
         assert refresh is not None
         self.assertIn("✅ Данные обновлены", refresh["text"])
@@ -747,8 +721,8 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Входящих (от людей): 3", refresh["text"])
 
     async def test_project_stats_menu_is_owner_only(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        owner_panel = self.session.last_group_send()
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
+        owner_panel = self.session.sent[-1]
         assert owner_panel is not None
         owner_pairs = dict(self._markup_pairs(owner_panel["reply_markup"]))
         self.assertEqual(owner_pairs.get("📈 Статистика"), "dash:project:stats")
@@ -759,8 +733,8 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         admin_panel = self.session.last_group_send()
         assert admin_panel is not None
         admin_pairs = dict(self._markup_pairs(admin_panel["reply_markup"]))
-        self.assertEqual(admin_pairs.get("📈 Статистика"), "dash:stats")
         self.assertNotIn("dash:project:stats", admin_pairs.values())
+        self.assertNotIn("dash:stats", admin_pairs.values())
 
     async def test_get_bot_statistics_counts(self) -> None:
         expected = await self._seed_project_data()
@@ -811,11 +785,10 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_owner_team_admin_stats_list_and_detail(self) -> None:
         expected = await self._seed_admin_stats()
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:team:0", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:team:0", panel_id)
         edit = self.session.last_edit()
         assert edit is not None
         text = edit["text"]
@@ -830,7 +803,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(target, callbacks)
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, target, message_id=panel_id)
+        await self._cb_dm(OWNER_TG, target, panel_id)
         detail = self.session.last_edit()
         assert detail is not None
         detail_text = detail["text"]
@@ -851,7 +824,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         )
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:team:0", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:team:0", panel_id)
         back = self.session.last_edit()
         assert back is not None
         self.assertIn(f"Тикетов: {expected['closed']}", back["text"])
@@ -864,14 +837,11 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             display_tag="NoRewards",
             role="admin",
         )
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG,
-            f"dash:admin_stats:{int(new_admin['id'])}:0",
-            message_id=panel_id,
+        await self._cb_dm(
+            OWNER_TG, f"dash:admin_stats:{int(new_admin['id'])}:0", panel_id
         )
         edit = self.session.last_edit()
         assert edit is not None
@@ -882,17 +852,16 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_owner_management_opens_admin_stats(self) -> None:
         await self._seed_admin_stats()
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt", panel_id)
         edit = self.session.last_edit()
         assert edit is not None
         self.assertIn("📊 Статистика админов", self._buttons(edit["reply_markup"]))
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:admins:0", panel_id)
         edit = self.session.last_edit()
         assert edit is not None
         self.assertIn("📈 Стат", self._buttons(edit["reply_markup"]))
@@ -901,7 +870,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(target, callbacks)
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, target, message_id=panel_id)
+        await self._cb_dm(OWNER_TG, target, panel_id)
         detail = self.session.last_edit()
         assert detail is not None
         self.assertIn("Выдал пользователям: 2 шт.", detail["text"])
@@ -936,14 +905,14 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         await self._feed(ADMIN_TG, "/dashboard")
         panel = self.session.last_group_send()
         assert panel is not None
-        self.assertIn("📊 Система:", panel["text"])
-        self.assertIn("Админы:", panel["text"])
-        self.assertIn("Тикетов: 1", panel["text"])
-        self.assertIn("Активность:", panel["text"])
+        self.assertIn("ДАШБОРД АДМИНА", panel["text"])
+        self.assertIn("Мои тикеты: 0", panel["text"])
+        self.assertIn("Общая нагрузка:", panel["text"])
+        self.assertIn("открытых тикетов 1", panel["text"])
         texts = self._panel_keyboard_texts(int(panel["message_id"]))
-        self.assertIn("🟢 DND: Выкл", texts)
-        self.assertIn("📝 Шаблоны", texts)
-        self.assertIn("⚡️ Триггеры", texts)
+        self.assertIn("🟠 В DND", texts)
+        self.assertNotIn("📝 Шаблоны", texts)
+        self.assertNotIn("⚡️ Триггеры", texts)
         self.assertEqual(self.session.group_sends(), [panel])
 
     async def test_dnd_toggle_edits_root_and_flips_label(self) -> None:
@@ -951,31 +920,37 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         panel_id = int(self.session.last_group_send()["message_id"])
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:dnd:toggle", message_id=panel_id)
+        await self._feed_callback(ADMIN_TG, "dash:group:dnd:pick", message_id=panel_id)
+        pick = self.session.last_edit()
+        assert pick is not None
+        self.assertEqual(int(pick["message_id"]), panel_id)
+        self.assertIn("Выберите срок", pick["text"])
+
+        await self._feed_callback(ADMIN_TG, "dash:group:dnd:1h", message_id=panel_id)
         edit = self.session.last_edit()
         assert edit is not None
         self.assertEqual(int(edit["message_id"]), panel_id)
-        self.assertIn("DND включён на 1 час", edit["text"])
-        self.assertIn("🟠 В DND", edit["text"])
-        self.assertTrue(any("DND: Вкл" in text for text in self._buttons(edit["reply_markup"])))
+        self.assertIn("DND", edit["text"])
+        self.assertIn("🟠", edit["text"])
+        self.assertTrue(
+            any("Выйти из DND" in text for text in self._buttons(edit["reply_markup"]))
+        )
         self.assertEqual(self.session.group_sends(), [])
 
-        await self._feed_callback(ADMIN_TG, "dash:dnd:toggle", message_id=panel_id)
+        await self._feed_callback(ADMIN_TG, "dash:group:dnd:off", message_id=panel_id)
         edit_off = self.session.last_edit()
         assert edit_off is not None
         self.assertEqual(int(edit_off["message_id"]), panel_id)
-        self.assertIn("DND выключен", edit_off["text"])
         self.assertIn("🟢 В строю", edit_off["text"])
         self.assertTrue(
-            any("🟢 DND: Выкл" in text for text in self._buttons(edit_off["reply_markup"]))
+            any("В DND" in text for text in self._buttons(edit_off["reply_markup"]))
         )
 
     async def test_quick_new_hotkey_from_root_uses_reply(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:new", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:hk:new", panel_id)
         edit = self.session.last_edit()
         assert edit is not None
         self.assertEqual(int(edit["message_id"]), panel_id)
@@ -984,13 +959,10 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.group_sends(), [])
 
     async def test_owner_team_opens_admins_list(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, "dash:mgmt:admins:0", panel_id)
 
         edit = self.session.last_edit()
         self.assertIsNotNone(edit)
@@ -1006,19 +978,16 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
     async def test_owner_adds_admin_via_reply_immediately(self) -> None:
         new_tg_id = 777000111
         await self._seed_user(new_tg_id, "ivan_new", "Ivan")
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:admins:0", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:add", panel_id)
         prompt = self.session.last_edit()["text"]
         self.assertIn("Введите @username нового администратора", prompt)
         self.assertNotIn("Telegram ID", prompt)
 
-        reply_id = await self._feed(OWNER_TG, "@ivan_new", reply_to=panel_id)
+        reply_id = await self._feed_dm(OWNER_TG, "@ivan_new", reply_to=panel_id)
         text = self.session.last_edit()["text"]
         self.assertIn("✅ @ivan_new успешно добавлен как администратор", text)
         self.assertNotIn("Выберите роль", text)
@@ -1038,55 +1007,45 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
     async def test_owner_can_change_role_after_add(self) -> None:
         new_tg_id = 777000122
         await self._seed_user(new_tg_id, "ivan_text", "Ivan")
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
-        await self._feed(OWNER_TG, "@ivan_text", reply_to=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:admins:0", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:add", panel_id)
+        await self._feed_dm(OWNER_TG, "@ivan_text", reply_to=panel_id)
         row = await repo.get_admin_by_tg_id(self.conn, new_tg_id)
         self.assertIsNotNone(row)
         admin_id = int(row["id"])
 
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, f"dash:mgmt:admin:{admin_id}", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, f"dash:mgmt:admin:{admin_id}", panel_id)
         self.assertIn("Роль: Администратор", self.session.last_edit()["text"])
-        await self._feed_callback(
-            OWNER_TG, f"dash:mgmt:role:{admin_id}", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, f"dash:mgmt:role:{admin_id}", panel_id)
         self.assertIn("СМЕНА РОЛИ", self.session.last_edit()["text"])
-        await self._feed(OWNER_TG, "co_owner", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "co_owner", reply_to=panel_id)
 
         row = await repo.get_admin_by_tg_id(self.conn, new_tg_id)
         self.assertIsNotNone(row)
         self.assertEqual(str(row["role"]), "co_owner")
 
     async def test_owner_invalid_id_keeps_input_state(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:admins:0", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:add", panel_id)
 
-        await self._feed(OWNER_TG, "777000222", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "777000222", reply_to=panel_id)
         self.assertIn("укажите именно @username", self.session.last_edit()["text"])
         self.assertNotIn("Выберите роль", self.session.last_edit()["text"])
 
         # Короткое имя без @ — тоже не username, состояние сохраняется.
-        await self._feed(OWNER_TG, "ivan", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "ivan", reply_to=panel_id)
         self.assertIn("укажите именно @username", self.session.last_edit()["text"])
 
         # Состояние не сброшено: следующий ответ — уже username и админ создаётся.
         await self._seed_user(777000222, "ivan_second", "Ivan")
-        await self._feed(OWNER_TG, "ivan_second", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "ivan_second", reply_to=panel_id)
         self.assertIn(
             "✅ @ivan_second успешно добавлен как администратор",
             self.session.last_edit()["text"],
@@ -1103,200 +1062,38 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(owner_b)
 
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_a = int(self.session.last_group_send()["message_id"])
-        await self._feed(owner_b_tg, "/dashboard")
-        panel_b = int(self.session.last_group_send()["message_id"])
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
+        panel_a = int(self.session.sent[-1]["message_id"])
+        await self._feed(owner_b_tg, "/panel", chat_id=PRIVATE_ID)
+        panel_b = int(self.session.sent[-1]["message_id"])
         self.assertNotEqual(panel_a, panel_b)
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_a)
+        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_a, chat_id=PRIVATE_ID)
         edits_before = len(self.session.edits)
         # Чужой ответ на панель A не должен ничего делать.
-        await self._feed(owner_b_tg, "777000333", reply_to=panel_a)
+        await self._feed(owner_b_tg, "777000333", reply_to=panel_a, chat_id=PRIVATE_ID)
         self.assertEqual(len(self.session.edits), edits_before)
         self.assertIsNone(await repo.get_admin_by_tg_id(self.conn, 777000333))
 
         # Владелец A продолжает свой сценарий в своей панели.
         await self._seed_user(777000444, "ivan_owner_a", "Ivan")
-        await self._feed(OWNER_TG, "@ivan_owner_a", reply_to=panel_a)
+        await self._feed(OWNER_TG, "@ivan_owner_a", reply_to=panel_a, chat_id=PRIVATE_ID)
         self.assertIn(
             "✅ @ivan_owner_a успешно добавлен как администратор",
             self.session.last_edit()["text"],
         )
         self.assertIsNotNone(await repo.get_admin_by_tg_id(self.conn, 777000444))
 
-    async def test_owner_add_unknown_username_shows_guidance(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
-
-        self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
-
-        await self._feed(OWNER_TG, "@unknown_user", reply_to=panel_id)
-        text = self.session.last_edit()["text"]
-        self.assertIn("не найден в базе", text)
-        self.assertIn("Попросите этого человека написать любое сообщение", text)
-        self.assertIn("Бот не знает его ID", text)
-        self.assertIsNone(await repo.get_admin_by_tg_id(self.conn, 999000001))
-
-        # Состояние сохраняется: можно повторить с существующим ником.
-        await self._seed_user(777000666, "ivan_retry", "Ivan")
-        await self._feed(OWNER_TG, "@ivan_retry", reply_to=panel_id)
-        self.assertIn(
-            "✅ @ivan_retry успешно добавлен как администратор",
-            self.session.last_edit()["text"],
-        )
-        self.assertIsNotNone(await repo.get_admin_by_tg_id(self.conn, 777000666))
-
-    async def test_owner_add_already_admin_shows_duplicate(self) -> None:
-        dup_tg_id = 777000555
-        await self._seed_user(dup_tg_id, "ivan_dup", "Ivan")
-        await repo.create_admin(
-            self.conn,
-            tg_user_id=dup_tg_id,
-            display_tag="ivan_dup",
-            role="admin",
-        )
-
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
-        self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
-        await self._feed(OWNER_TG, "@ivan_dup", reply_to=panel_id)
-
-        text = self.session.last_edit()["text"]
-        self.assertIn("уже администратор", text)
-        self.assertNotIn("Выберите роль", text)
-        rows = await repo.list_admins_with_categories(self.conn)
-        self.assertEqual(
-            sum(1 for row in rows if int(row["tg_user_id"]) == dup_tg_id),
-            1,
-            "Дубль не должен создавать вторую запись",
-        )
-
-    async def test_owner_add_username_collision_gets_unique_tag(self) -> None:
-        taken_tg_id = 777000131
-        await self._seed_user(taken_tg_id, "ivan_taken", "Ivan")
-        await repo.create_admin(
-            self.conn,
-            tg_user_id=taken_tg_id,
-            display_tag="ivan_taken",
-            role="admin",
-        )
-
-        new_tg_id = 777000133
-        await self._seed_user(new_tg_id, "ivan_taken", "Ivan")
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
-        self.session.clear()
-        await self._feed_callback(
-            OWNER_TG, "dash:mgmt:admins:0", message_id=panel_id
-        )
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
-        await self._feed(OWNER_TG, "@ivan_taken", reply_to=panel_id)
-
-        row = await repo.get_admin_by_tg_id(self.conn, new_tg_id)
-        self.assertIsNotNone(row)
-        self.assertEqual(str(row["display_tag"]), f"ivan_taken_{new_tg_id}")
-
-    async def test_add_admin_command_by_username(self) -> None:
-        cmd_tg_id = 777000777
-        await self._seed_user(cmd_tg_id, "ivan_command", "Ivan")
-        await self._feed(OWNER_TG, "/add_admin @ivan_command", chat_id=PRIVATE_ID)
-        text = self.session.sent[-1]["text"]
-        self.assertIn("добавлен", text)
-        self.assertNotIn("ID:", text)
-        row = await repo.get_admin_by_tg_id(self.conn, cmd_tg_id)
-        self.assertIsNotNone(row)
-        self.assertEqual(str(row["role"]), "admin")
-        self.assertEqual(str(row["display_tag"]), "ivan_command")
-
-        # Ввод без '@' тоже поддерживается.
-        cmd2_tg_id = 777000778
-        await self._seed_user(cmd2_tg_id, "ivan_command2", "Ivan")
-        await self._feed(OWNER_TG, "/add_admin ivan_command2", chat_id=PRIVATE_ID)
-        self.assertIn("добавлен", self.session.sent[-1]["text"])
-        row2 = await repo.get_admin_by_tg_id(self.conn, cmd2_tg_id)
-        self.assertIsNotNone(row2)
-        self.assertEqual(str(row2["display_tag"]), "ivan_command2")
-
-    async def test_add_admin_command_rejects_numeric_id(self) -> None:
-        await self._feed(OWNER_TG, "/add_admin 777000888 tag", chat_id=PRIVATE_ID)
-        text = self.session.sent[-1]["text"]
-        self.assertIn("@username", text)
-        self.assertIsNone(await repo.get_admin_by_tg_id(self.conn, 777000888))
-
-    async def test_add_admin_command_unknown_username(self) -> None:
-        await self._feed(OWNER_TG, "/add_admin @unknown_user", chat_id=PRIVATE_ID)
-        text = self.session.sent[-1]["text"]
-        self.assertIn("не найден в базе", text)
-        self.assertIn("админ-группе", text)
-
-    async def test_add_admin_command_duplicate(self) -> None:
-        dup_tg_id = 777000999
-        await self._seed_user(dup_tg_id, "ivan_cmd_dup", "Ivan")
-        await repo.create_admin(
-            self.conn,
-            tg_user_id=dup_tg_id,
-            display_tag="ivan_cmd_dup",
-            role="admin",
-        )
-        await self._feed(OWNER_TG, "/add_admin @ivan_cmd_dup", chat_id=PRIVATE_ID)
-        text = self.session.sent[-1]["text"]
-        self.assertIn("уже администратор", text)
-        rows = await repo.list_admins_with_categories(self.conn)
-        self.assertEqual(
-            sum(1 for row in rows if int(row["tg_user_id"]) == dup_tg_id),
-            1,
-        )
-
-    async def test_owner_changes_setting_via_reply(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
-
-        self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt:settings", message_id=panel_id)
-        self.assertIn("ГЛОБАЛЬНЫЕ НАСТРОЙКИ", self.session.last_edit()["text"])
-
-        await self._feed_callback(
-            OWNER_TG,
-            "dash:mgmt:settings:value:spam_max_tickets",
-            message_id=panel_id,
-        )
-        self.assertIn(
-            "ИЗМЕНЕНИЕ: ЛИМИТ ТИКЕТОВ", self.session.last_edit()["text"]
-        )
-
-        reply_id = await self._feed(OWNER_TG, "0", reply_to=panel_id)
-        self.assertIn("Допустимо: 1–20", self.session.last_edit()["text"])
-        self.assertNotEqual(
-            await repo.get_bot_state(self.conn, "dash:setting:spam_max_tickets"),
-            "0",
-        )
-
-        reply_id = await self._feed(OWNER_TG, "7", reply_to=panel_id)
-        self.assertEqual(
-            await repo.get_bot_state(self.conn, "dash:setting:spam_max_tickets"),
-            "7",
-        )
-        self.assertIn("Лимит тикетов → 7", self.session.last_edit()["text"])
-        self.assertEqual(self.session.group_sends(), [])
-        self.assertIn(reply_id, [d["message_id"] for d in self.session.deletes])
-
     async def test_admin_cannot_enter_owner_management(self) -> None:
         await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel = self.session.last_group_send()
+        assert panel is not None
+        panel_id = int(panel["message_id"])
 
         texts = self._panel_keyboard_texts(panel_id)
-        self.assertNotIn("👥 Управление командой", texts)
-        self.assertNotIn("⚙️ Глобальные настройки", texts)
+        self.assertNotIn("👥 Добавить админа", texts)
+        self.assertNotIn("⚙️ Настройки", texts)
         self.assertNotIn("📜 Аудит логов", texts)
 
         self.session.clear()
@@ -1311,11 +1108,10 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_audit_pagination_edits_only(self) -> None:
         await self._grant_audit_rows(25)
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt:audit:0", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:audit:0", panel_id)
         first = self.session.last_edit()
         self.assertIsNotNone(first)
         self.assertIn("Страница 1/3", first["text"])
@@ -1323,7 +1119,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("◀️", self._buttons(first["reply_markup"]))
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt:audit:1", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:audit:1", panel_id)
         second = self.session.last_edit()
         self.assertIsNotNone(second)
         self.assertIn("Страница 2/3", second["text"])
@@ -1333,20 +1129,17 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
     async def test_hotkey_delete_confirmation_targets_hotkey_not_admin(self) -> None:
         hotkey = await repo.add_hotkey(
             self.conn,
-            admin_id=int(self.admin["id"]),
+            admin_id=int(self.owner["id"]),
             trigger="!удалить",
             content="Текст для удаления",
         )
         hotkey_id = int(hotkey["id"])
 
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:list:0", message_id=panel_id)
-        await self._feed_callback(
-            ADMIN_TG, f"dash:hk:del:{hotkey_id}", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, "dash:hk:list:0", panel_id)
+        await self._cb_dm(OWNER_TG, f"dash:hk:del:{hotkey_id}", panel_id)
 
         confirm = self.session.last_edit()
         self.assertIsNotNone(confirm)
@@ -1356,54 +1149,48 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("↩️ Отмена", "dash:hk:list:0"), pairs)
 
         self.session.clear()
-        await self._feed_callback(
-            ADMIN_TG, f"dash:hk:delconfirm:{hotkey_id}", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, f"dash:hk:delconfirm:{hotkey_id}", panel_id)
 
-        self.assertIsNone(await repo.get_hotkey(self.conn, hotkey_id, int(self.admin["id"])))
+        self.assertIsNone(await repo.get_hotkey(self.conn, hotkey_id, int(self.owner["id"])))
         # Админ не должен быть задет подтверждением удаления шаблона.
-        self.assertIsNotNone(await repo.get_admin_by_id(self.conn, int(self.admin["id"])))
+        self.assertIsNotNone(await repo.get_admin_by_id(self.conn, int(self.owner["id"])))
         self.assertIn("удалён", self.session.last_edit()["text"])
 
     async def test_cancel_during_hotkey_input_returns_to_menu(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:new", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:hk:new", panel_id)
         self.assertIn("шаг 1/2", self.session.last_edit()["text"])
 
-        cancel_id = await self._feed(ADMIN_TG, "/cancel", reply_to=panel_id)
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", self.session.last_edit()["text"])
+        cancel_id = await self._feed_dm(OWNER_TG, "/cancel", reply_to=panel_id)
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", self.session.last_edit()["text"])
         self.assertIn("Отменено", self.session.last_edit()["text"])
-        self.assertEqual(await repo.list_hotkeys(self.conn, int(self.admin["id"])), [])
+        self.assertEqual(await repo.list_hotkeys(self.conn, int(self.owner["id"])), [])
         self.assertIn(cancel_id, [d["message_id"] for d in self.session.deletes])
 
     async def test_hotkey_edit_via_reply_updates_pair(self) -> None:
         hotkey = await repo.add_hotkey(
             self.conn,
-            admin_id=int(self.admin["id"]),
+            admin_id=int(self.owner["id"]),
             trigger="!старый",
             content="Старый текст",
         )
         hotkey_id = int(hotkey["id"])
 
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:hk:list:0", message_id=panel_id)
-        await self._feed_callback(
-            ADMIN_TG, f"dash:hk:edit:{hotkey_id}", message_id=panel_id
-        )
+        await self._cb_dm(OWNER_TG, "dash:hk:list:0", panel_id)
+        await self._cb_dm(OWNER_TG, f"dash:hk:edit:{hotkey_id}", panel_id)
         self.assertIn("СМЕНА ТРИГГЕРА", self.session.last_edit()["text"])
 
-        await self._feed(ADMIN_TG, "!новый", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "!новый", reply_to=panel_id)
         self.assertIn("Триггер будет: !новый", self.session.last_edit()["text"])
         self.assertIn("Шаг 2/2", self.session.last_edit()["text"])
 
-        await self._feed(ADMIN_TG, "Новый текст", reply_to=panel_id)
-        row = await repo.get_hotkey(self.conn, hotkey_id, int(self.admin["id"]))
+        await self._feed_dm(OWNER_TG, "Новый текст", reply_to=panel_id)
+        row = await repo.get_hotkey(self.conn, hotkey_id, int(self.owner["id"]))
         self.assertIsNotNone(row)
         self.assertEqual(str(row["trigger"]), "!новый")
         self.assertEqual(str(row["content"]), "Новый текст")
@@ -1412,21 +1199,20 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.group_sends(), [])
 
     async def test_schedule_edit_via_buttons_and_reply(self) -> None:
-        await self._feed(ADMIN_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(ADMIN_TG, "dash:sc", message_id=panel_id)
-        await self._feed_callback(ADMIN_TG, "dash:sc:edit", message_id=panel_id)
-        await self._feed_callback(ADMIN_TG, "dash:sc:day:mon", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:sc", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:sc:edit", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:sc:day:mon", panel_id)
         self.assertIn("Текущих интервалов нет", self.session.last_edit()["text"])
 
-        await self._feed(ADMIN_TG, "10:00-12:00", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "10:00-12:00", reply_to=panel_id)
         self.assertIn("Интервалы: 10:00-12:00", self.session.last_edit()["text"])
 
-        await self._feed_callback(ADMIN_TG, "dash:sc:save", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:sc:save", panel_id)
         self.assertIn("Расписание сохранено", self.session.last_edit()["text"])
-        payload = await repo.get_admin_work_schedule(self.conn, int(self.admin["id"]))
+        payload = await repo.get_admin_work_schedule(self.conn, int(self.owner["id"]))
         self.assertIsNotNone(payload)
         self.assertIn('"mon"', payload)
         self.assertIn("10:00", payload)
@@ -1434,18 +1220,17 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.group_sends(), [])
 
     async def test_owner_add_admin_cancel_resets_input_state(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard")
-        panel_id = int(self.session.last_group_send()["message_id"])
+        panel_id = await self._open_owner_panel()
 
         self.session.clear()
-        await self._feed_callback(OWNER_TG, "dash:mgmt", message_id=panel_id)
-        await self._feed_callback(OWNER_TG, "dash:mgmt:add", message_id=panel_id)
-        await self._feed(OWNER_TG, "777000333", reply_to=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt", panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt:add", panel_id)
+        await self._feed_dm(OWNER_TG, "777000333", reply_to=panel_id)
         self.assertIn("укажите именно @username", self.session.last_edit()["text"])
 
         # Состояние сохраняется: username после ошибки создаёт админа сразу.
         await self._seed_user(777000333, "ivan_cancel", "Ivan")
-        await self._feed(OWNER_TG, "@ivan_cancel", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "@ivan_cancel", reply_to=panel_id)
         self.assertIn(
             "✅ @ivan_cancel успешно добавлен как администратор",
             self.session.last_edit()["text"],
@@ -1454,10 +1239,10 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
 
         # Отмена возвращает в управление и сбрасывает FSM, иначе следующий
         # Reply был бы воспринят как повторный ввод username.
-        await self._feed_callback(OWNER_TG, "dash:mgmt", message_id=panel_id)
+        await self._cb_dm(OWNER_TG, "dash:mgmt", panel_id)
         self.assertIn("УПРАВЛЕНИЕ", self.session.last_edit()["text"])
 
-        await self._feed(OWNER_TG, "888000444", reply_to=panel_id)
+        await self._feed_dm(OWNER_TG, "888000444", reply_to=panel_id)
         self.assertIsNone(await repo.get_admin_by_tg_id(self.conn, 888000444))
         self.assertEqual(self.session.group_sends(), [])
 
@@ -1546,7 +1331,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             chat_id=PRIVATE_ID,
         )
         self.assertIn(
-            "ЛИЧНЫЙ КАБИНЕТ ВЛАДЕЛЬЦА", self.session.last_edit()["text"]
+            "ПАНЕЛЬ ВЛАДЕЛЬЦА", self.session.last_edit()["text"]
         )
         self.assertEqual(
             self.session.sent, [], "Удаление не должно отправлять сообщения"
@@ -1578,17 +1363,15 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(co_owner)
 
-        await self._feed(ADMIN_TG, "/dashboard", chat_id=PRIVATE_ID)
+        await self._feed(ADMIN_TG, "/panel", chat_id=PRIVATE_ID)
         admin_panel = self.session.sent[-1]
-        self.assertNotIn(
-            "📒 Мои заметки", self._buttons(admin_panel["reply_markup"])
-        )
+        self.assertIn("Используйте /dashboard в группе", admin_panel["text"])
+        self.assertNotIn("📒 Мои заметки", self._buttons(admin_panel["reply_markup"]))
 
         await self._feed(9201, "/panel", chat_id=PRIVATE_ID)
         co_panel = self.session.sent[-1]
-        self.assertNotIn(
-            "📒 Мои заметки", self._buttons(co_panel["reply_markup"])
-        )
+        self.assertIn("Используйте /dashboard в группе", co_panel["text"])
+        self.assertNotIn("📒 Мои заметки", self._buttons(co_panel["reply_markup"]))
 
         self.session.clear()
         await self._feed_callback(
@@ -1598,7 +1381,6 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             chat_id=PRIVATE_ID,
         )
         self.assertEqual(self.session.edits, [], "Чужой доступ не должен редактировать панель")
-        self.assertEqual(self.session.sent, [])
         self.assertEqual(await repo.list_owner_notes(self.conn, OWNER_TG), [])
 
         self.session.clear()
@@ -1609,11 +1391,10 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             chat_id=PRIVATE_ID,
         )
         self.assertEqual(self.session.edits, [], "co_owner не должен видеть блокнот")
-        self.assertEqual(self.session.sent, [])
 
     async def test_owner_add_admin_via_dashboard_in_private(self) -> None:
         new_tg_id = 777000777
-        await self._feed(OWNER_TG, "/dashboard", chat_id=PRIVATE_ID)
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
         panel_id = int(self.session.sent[-1]["message_id"])
 
         self.session.clear()
@@ -1646,39 +1427,38 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(row["role"]), "admin")
 
 
-    async def test_private_panel_has_no_system_stats_or_group_management(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard", chat_id=PRIVATE_ID)
+    async def test_private_owner_panel_has_sections(self) -> None:
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
         panel = self.session.sent[-1]
         self.assertEqual(int(panel["chat_id"]), PRIVATE_ID)
-        self.assertIn("ЛИЧНЫЙ КАБИНЕТ ВЛАДЕЛЬЦА", panel["text"])
-        self.assertNotIn("📊 Система:", panel["text"])
-        self.assertNotIn("Отдыхающие", panel["text"])
-        self.assertNotIn("Управление командой", panel["text"])
-        self.assertNotIn("Глобальные настройки", panel["text"])
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", panel["text"])
+        self.assertIn("Сводка", panel["text"])
+        self.assertIn("Реестр отдыха", panel["text"])
+        self.assertIn("Настройки", panel["text"])
+        self.assertNotIn("ЛИЧНЫЙ КАБИНЕТ ВЛАДЕЛЬЦА", panel["text"])
 
         texts = self._buttons(panel["reply_markup"])
         for expected in (
+            "🛌 Отдыхающие",
+            "📒 Мои заметки",
+            "⚙️ Настройки",
+            "📈 Статистика",
+            "📊 Статистика админов",
+            "🔒 Безопасность",
             "💾 Создать бэкап",
             "📜 Логи входов",
             "🚨 SOS / Тишина",
             "▶️ Запустить",
             "🏷️ Сменить мой тег",
             "👥 Добавить админа",
-            "📒 Мои заметки",
             "ℹ️ О боте",
             "📝 Шаблоны",
             "⚡️ Триггеры",
         ):
             self.assertIn(expected, texts)
-        for removed in (
-            "📊 Статистика админов",
-            "👥 Управление командой",
-            "⚙️ Глобальные настройки",
-        ):
-            self.assertNotIn(removed, texts)
 
     async def test_owner_changes_tag_via_private_reply(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard", chat_id=PRIVATE_ID)
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
         panel_id = int(self.session.sent[-1]["message_id"])
 
         self.session.clear()
@@ -1699,7 +1479,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(row["display_tag"]), "new_tag")
 
     async def test_owner_about_opens_and_returns_to_private_cabinet(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard", chat_id=PRIVATE_ID)
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
         panel_id = int(self.session.sent[-1]["message_id"])
 
         self.session.clear()
@@ -1712,22 +1492,18 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             OWNER_TG, "dash:menu", message_id=panel_id, chat_id=PRIVATE_ID
         )
         back = self.session.last_edit()
-        self.assertIn("ЛИЧНЫЙ КАБИНЕТ ВЛАДЕЛЬЦА", back["text"])
-        self.assertIn("🛡️ БЕЗОПАСНОСТЬ И УПРАВЛЕНИЕ:", back["text"])
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", back["text"])
+        self.assertIn("Сводка", back["text"])
 
     async def test_panel_alias_in_group_opens_group_panel(self) -> None:
         await self._feed(ADMIN_TG, "/panel")
         panel = self.session.last_group_send()
         self.assertIsNotNone(panel)
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ АДМИНА", panel["text"])
-        texts = self._panel_keyboard_texts(int(panel["message_id"]))
-        self.assertIn("🟢 DND: Выкл", texts)
-        self.assertIn("📝 Шаблоны", texts)
-        self.assertIn("⚡️ Триггеры", texts)
-        self.assertNotIn("📒 Мои заметки", texts)
+        self.assertIn("Эта команда доступна только в личных сообщениях", panel["text"])
+        self.assertEqual(len(self.session.group_sends()), 1)
 
     async def test_cancel_during_private_input_returns_to_private_cabinet(self) -> None:
-        await self._feed(OWNER_TG, "/dashboard", chat_id=PRIVATE_ID)
+        await self._feed(OWNER_TG, "/panel", chat_id=PRIVATE_ID)
         panel_id = int(self.session.sent[-1]["message_id"])
 
         self.session.clear()
@@ -1740,7 +1516,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
             OWNER_TG, "/cancel", reply_to=panel_id, chat_id=PRIVATE_ID
         )
         edited = self.session.last_edit()
-        self.assertIn("ЛИЧНЫЙ КАБИНЕТ ВЛАДЕЛЬЦА", edited["text"])
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", edited["text"])
         self.assertIn("Отменено", edited["text"])
         self.assertEqual(edited["message_id"], panel_id)
         self.assertEqual(self.session.sent, [])

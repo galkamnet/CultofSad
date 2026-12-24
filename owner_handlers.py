@@ -22,12 +22,13 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import repositories as repo
 from config import settings
 from database import get_conn
+from keyboards import dynamic_welcome_keyboard
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, is_valid_display_tag
 from norm_report import run_weekly_norm_report
 from states import MentionTriggerStates, OwnerPanel, OwnerStatsMenu, RestFlow
 from trigger_handlers import refresh_trigger_cache
-from utils import _field
+from utils import _field, parse_tg_username
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +116,14 @@ def _format_admin_list(rows: Any, all_category_names: Any = None) -> str:
         else:
             categories_label = "—"
         inactive_label = "" if _field(row, "is_active", 1) else " • выкл."
+        dnd_label = (
+            f" • ⏳ до {repo.format_dnd_until_hhmm(_field(row, 'dnd_until'))}"
+            if repo.is_dnd_admin_row(row)
+            else ""
+        )
         lines.append(
-            f"👤 ID: {tg_user_id} | Тег: {format_display_tag(tag)} | Роль: {role}{inactive_label} | Кат.: {categories_label}"
+            f"👤 ID: {tg_user_id} | Тег: {format_display_tag(tag)} | Роль: {role}"
+            f"{inactive_label}{dnd_label} | Кат.: {categories_label}"
         )
     return "\n".join(lines)
 
@@ -367,6 +374,11 @@ def format_admin_card(admin: Any, category_names: Any = None) -> str:
     )
     lines.append(f"ID: {_field(admin, 'tg_user_id')}")
     lines.append(f"На отдыхе: {'да' if _field(admin, 'is_on_vacation') else 'нет'}")
+    if repo.is_dnd_admin_row(admin):
+        lines.append(
+            "Не беспокоить: до "
+            f"{repo.format_dnd_until_hhmm(_field(admin, 'dnd_until'))}"
+        )
     lines.append(f"Категории: {', '.join(names) if names else '—'}")
     return "\n".join(lines)
 
@@ -388,44 +400,104 @@ def _category_detail_text(category: Any, assigned_tags: Any = None) -> str:
     return "\n".join(lines)
 
 
+ADMIN_ADD_USERNAME_HINT = (
+    "Пожалуйста, укажите именно @username (например, @ivan_petrov). "
+    "Числовой ID и обычные имена не принимаются."
+)
+
+
+def _admin_add_prompt() -> str:
+    return "\n".join(
+        [
+            "✏️ ДОБАВЛЕНИЕ АДМИНИСТРАТОРА",
+            "",
+            "Введите @username нового администратора.",
+            "Пример: @ivan_petrov",
+            "(ID подставится автоматически)",
+            "",
+            "/cancel — отмена",
+        ]
+    )
+
+
+def _admin_add_not_found(username: str) -> str:
+    return "\n".join(
+        [
+            f"❌ Пользователь @{username} не найден в базе.",
+            "",
+            "Бот не знает его ID.",
+            "",
+            "Попросите этого человека написать любое сообщение в админ-группе,",
+            "чтобы бот его запомнил. После этого повторите добавление.",
+            "",
+            "Попробуйте другой @username или /cancel.",
+        ]
+    )
+
+
+async def _respond_panel_or_reply(
+    message: Message,
+    state: FSMContext,
+    text: str,
+    keyboard: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Обновляет сообщение панели, если оно известно, иначе отправляет ответ."""
+    data = await state.get_data()
+    chat_id = data.get("panel_chat_id")
+    panel_id = data.get("panel_message_id")
+    bot = getattr(message, "bot", None)
+    if chat_id and panel_id and bot is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=int(chat_id),
+                message_id=int(panel_id),
+                text=text,
+                reply_markup=keyboard,
+            )
+            return
+        except Exception:
+            logger.warning("Не удалось обновить панель добавления админа", exc_info=True)
+    await message.answer(text, reply_markup=keyboard)
+
+
 @router.message(Command("add_admin"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
 async def cmd_add_admin(message: Message) -> None:
-    """/add_admin <tg_id> <tag> — добавляет администратора (по умолчанию в universal)."""
+    """``/add_admin @username`` — добавляет администратора (по умолчанию в universal)."""
     parts = (message.text or "").split()
-    if len(parts) != 3:
-        await message.answer("Использование: /add_admin <tg_id> <tag>")
-        return
-    tg_user_id = _parse_tg_id(parts[1])
-    tag = parts[2]
-    if tg_user_id is None:
-        await message.answer("Ошибка: tg_id должен быть числом.")
-        return
-    if not _is_valid_tag(tag):
+    if len(parts) != 2:
         await message.answer(
-            "Ошибка: тег должен быть 1–30 символов: буквы, цифры и символы _ - ."
+            "Использование: /add_admin @username\n\n" + ADMIN_ADD_USERNAME_HINT
         )
         return
-
-    conn = get_conn()
-    if await repo.get_admin_by_tg_id(conn, tg_user_id) is not None:
-        await message.answer(f"Админ с ID {tg_user_id} уже есть в базе.")
-        return
-    if await repo.get_admin_by_display_tag(conn, tag) is not None:
-        await message.answer(f"Тег {format_display_tag(tag)} уже занят.")
+    username = parse_tg_username(parts[1])
+    if username is None:
+        await message.answer(f"Ошибка: {ADMIN_ADD_USERNAME_HINT}")
         return
 
-    try:
-        admin = await repo.create_admin(conn, tg_user_id=tg_user_id, display_tag=tag, role="admin")
-    except sqlite3.IntegrityError:
-        await conn.rollback()
-        await message.answer("Не удалось добавить админа: запись уже существует.")
+    _, error = await repo.create_admin_by_username(get_conn(), username)
+    if error == "not_found":
+        await message.answer(_admin_add_not_found(username))
         return
-
-    universal = await repo.get_category_by_slug(conn, "universal")
-    if universal is not None:
-        await repo.insert_admin_categories(conn, _field(admin, "id"), [_field(universal, "id")])
-
-    await message.answer(f"✅ Админ {format_display_tag(tag)} (ID: {tg_user_id}) добавлен.")
+    if error == "duplicate":
+        user = await repo.get_user_by_telegram_username(get_conn(), username)
+        existing = (
+            await repo.get_admin_by_tg_id(
+                get_conn(), int(_field(user, "tg_user_id"))
+            )
+            if user is not None
+            else None
+        )
+        label = (
+            format_display_tag(_field(existing, "display_tag"))
+            if existing is not None
+            else "этот пользователь"
+        )
+        await message.answer(f"@{username} уже администратор ({label}).")
+        return
+    if error is not None:
+        await message.answer(f"Ошибка: {ADMIN_ADD_USERNAME_HINT}")
+        return
+    await message.answer(f"✅ @{username} успешно добавлен как администратор.")
 
 
 @router.message(Command("set_cats"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
@@ -510,17 +582,6 @@ async def cmd_del_admin(message: Message) -> None:
         return
     await repo.set_admin_active(conn, _field(admin, "id"), False)
     await message.answer("🗑 Админ деактивирован.")
-
-
-@router.message(Command("panel", "owner"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
-async def cmd_panel(message: Message, state: FSMContext) -> None:
-    """/panel — главное меню inline-панели владельца."""
-    await state.clear()
-    conn = get_conn()
-    await message.answer(
-        await _owner_main_text(conn),
-        reply_markup=await _main_keyboard_dynamic(conn),
-    )
 
 
 async def _edit_callback(
@@ -1049,10 +1110,15 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
             await _render_admins(callback, conn)
         elif action == "add_admin":
             await state.set_data({})
-            await state.set_state(OwnerPanel.waiting_admin_tg_id)
+            if callback.message is not None:
+                await state.update_data(
+                    panel_chat_id=int(callback.message.chat.id),
+                    panel_message_id=int(callback.message.message_id),
+                )
+            await state.set_state(OwnerPanel.waiting_admin_username)
             await _edit_callback(
                 callback,
-                "Введите Telegram ID нового администратора:",
+                _admin_add_prompt(),
                 _back_keyboard("owner:admin_list"),
             )
         elif action == "add_role":
@@ -1434,6 +1500,55 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
         await _answer_callback(callback, "Ошибка. Попробуйте ещё раз.", show_alert=True)
 
 
+# --- Callback handlers for new /panel features ---
+
+@router.callback_query(F.data == "owner:announce")
+async def owner_announce_callback(callback: CallbackQuery) -> None:
+    """///owner:announce — запуск сценария объявления (только для owner/co_owner)."""
+    from announce import announce_start
+    await announce_start(callback.message, callback.fsm)  # type: ignore[attr-defined]
+
+
+@router.callback_query(F.data == "owner:report_now")
+async def owner_report_now_callback(callback: CallbackQuery) -> None:
+    """///owner:report_now — ручной вызов еженедельного отчета (только для owner)."""
+    from handlers.weekly_report import run_weekly_admin_report
+    from config import settings
+
+    if not settings.owner_ids:
+        await callback.answer("⛔ Нет настроенных владельцев для рассылки.", show_alert=True)
+        return
+
+    conn = get_conn()
+    bot = callback.bot
+    if bot is None:
+        await callback.answer("⛔ Bot instance unavailable.", show_alert=True)
+        return
+
+    sent = await run_weekly_admin_report(bot, now=datetime.now())
+    if sent:
+        await callback.answer("✅ Отчет отправлен владельцу(ам).", show_alert=True)
+    else:
+        await callback.answer("⚗️ Не удалось отправить отчет.", show_alert=True)
+
+
+@router.callback_query(F.data == "owner:admin_list")
+async def owner_admin_list_callback(callback: CallbackQuery) -> None:
+    """///owner:admin_list — управление списком админов (только для owner)."""
+    conn = get_conn()
+    rows = await repo.list_admins_with_categories(conn)
+    if not rows:
+        await callback.answer("Админов пока нет.", show_alert=True)
+        return
+    all_names = {_field(row, "name") for row in await repo.list_categories(conn)}
+    text = _format_admin_list(rows, all_names)
+    builder = _admins_keyboard(rows)
+    await callback.answer()
+    await _edit_callback(callback, text, builder)
+
+
+# --- End of new callback handlers ---
+
 async def _panel_input_conn(message: Message, state: FSMContext) -> Any | None:
     """Проверяет права панели для текстового ввода; обрабатывает отмену по '/'."""
     admin = await _require_panel_message(message, state)
@@ -1446,46 +1561,64 @@ async def _panel_input_conn(message: Message, state: FSMContext) -> Any | None:
     return get_conn()
 
 
-@router.message(StateFilter(OwnerPanel.waiting_admin_tg_id), F.chat.type == ChatType.PRIVATE)
-async def owner_add_tg_id_input(message: Message, state: FSMContext) -> None:
+@router.message(StateFilter(OwnerPanel.waiting_admin_username), F.chat.type == ChatType.PRIVATE)
+async def owner_add_username_input(message: Message, state: FSMContext) -> None:
     conn = await _panel_input_conn(message, state)
     if conn is None:
         return
-    parts = (message.text or "").split()
-    tg_user_id = _parse_tg_id(parts[0]) if len(parts) == 1 else None
-    if tg_user_id is None:
-        await message.answer("Ошибка: введите только Telegram ID числом.")
+    username = parse_tg_username(message.text)
+    if username is None:
+        await _respond_panel_or_reply(
+            message,
+            state,
+            f"{ADMIN_ADD_USERNAME_HINT}\n\n{_admin_add_prompt()}",
+            _back_keyboard("owner:admin_list"),
+        )
         return
-    if await repo.get_admin_by_tg_id(conn, tg_user_id) is not None:
-        await message.answer("Такой администратор уже есть в базе.")
-        return
-    await state.update_data(pending_admin_tg_id=tg_user_id)
-    await state.set_state(OwnerPanel.waiting_admin_tag)
-    await message.answer("Введите тег нового администратора:")
 
+    _, error = await repo.create_admin_by_username(conn, username)
+    if error == "not_found":
+        await _respond_panel_or_reply(
+            message, state, _admin_add_not_found(username), _back_keyboard("owner:admin_list")
+        )
+        return
+    if error == "duplicate":
+        user = await repo.get_user_by_telegram_username(conn, username)
+        existing = (
+            await repo.get_admin_by_tg_id(conn, int(_field(user, "tg_user_id")))
+            if user is not None
+            else None
+        )
+        label = (
+            format_display_tag(_field(existing, "display_tag"))
+            if existing is not None
+            else "этот пользователь"
+        )
+        await _respond_panel_or_reply(
+            message,
+            state,
+            f"❌ @{username} уже администратор ({label}).\n\n"
+            "Выберите другого пользователя или /cancel.",
+            _back_keyboard("owner:admin_list"),
+        )
+        return
+    if error is not None:
+        await _respond_panel_or_reply(
+            message,
+            state,
+            f"{ADMIN_ADD_USERNAME_HINT}\n\n{_admin_add_prompt()}",
+            _back_keyboard("owner:admin_list"),
+        )
+        return
 
-@router.message(StateFilter(OwnerPanel.waiting_admin_tag), F.chat.type == ChatType.PRIVATE)
-async def owner_add_tag_input(message: Message, state: FSMContext) -> None:
-    conn = await _panel_input_conn(message, state)
-    if conn is None:
-        return
-    tag = (message.text or "").strip()
-    if not _is_valid_tag(tag):
-        await message.answer("Ошибка: тег должен быть 1–30 символов: буквы, цифры и символы _ - .")
-        return
-    if await repo.get_admin_by_display_tag(conn, tag) is not None:
-        await message.answer(f"Тег {format_display_tag(tag)} уже занят.")
-        return
-    await state.update_data(pending_admin_tag=tag)
-    await state.set_state(OwnerPanel.waiting_admin_role)
-    await message.answer("Выберите роль:", reply_markup=_roles_keyboard())
-
-
-@router.message(StateFilter(OwnerPanel.waiting_admin_role), F.chat.type == ChatType.PRIVATE)
-async def owner_add_role_input(message: Message, state: FSMContext) -> None:
-    if await _panel_input_conn(message, state) is None:
-        return
-    await message.answer("Выберите роль кнопкой ниже:", reply_markup=_roles_keyboard())
+    rows = await repo.list_admins_with_categories(conn)
+    await _respond_panel_or_reply(
+        message,
+        state,
+        f"✅ @{username} успешно добавлен как администратор.",
+        _admins_keyboard(rows),
+    )
+    await state.clear()
 
 
 @router.message(StateFilter(OwnerPanel.waiting_new_tag), F.chat.type == ChatType.PRIVATE)
@@ -1818,13 +1951,18 @@ async def _owner_main_text(conn: Any) -> str:
     total = await repo.count_active_admins(conn)
     resting = await repo.count_rest_resting(conn)
     failed = await repo.count_rest_failed(conn)
+    dnd = await repo.count_dnd_active(conn)
     today = await repo.get_rest_today_returns(conn, int(time.time()))
     lines = ["◼ Панель владельца", "Выберите раздел:", ""]
     if total == 0:
         lines.extend(["🛌 Отдыхающие", "Админов пока нет"])
         return "\n".join(lines)
     lines.append("🛌 Отдыхающие")
-    lines.append(f"В строю: {max(0, total - resting - failed)} · Отдыхают: {resting}")
+    in_service = max(0, total - resting - failed - dnd)
+    lines.append(
+        f"В строю: {in_service} · Отдыхают: {resting}"
+        + (f" · DND: {dnd}" if dnd else "")
+    )
     if today:
         times = [repo.format_rest_time_of_day(timestamp) for timestamp in today[:3]]
         if len(today) > 3:
@@ -2976,3 +3114,102 @@ async def rest_edit_both_term_input(message: Message, state: FSMContext) -> None
         record,
         pending_reason=data.get("rest_pending_reason"),
     )
+
+
+# --- /panel command -----------------------------------------------------------
+
+@router.message(Command("panel"), F.chat.type == ChatType.PRIVATE)
+async def cmd_panel(message: Message) -> None:
+    """///panel — панель управления в зависимости от роли.
+
+    Только в личных сообщениях с ботом.
+    - Владелец (owner/co_owner) — полная панель: Тикеты, Отдых, Статистика,
+      Объявления, Отчет, Управление админами.
+    - Админ (admin) — упрощенная панель админа (без статистики и управления отдыхом других).
+    - Если админа нет в таблице — доступ запрещен.
+    """
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(conn, message.from_user.id, getattr(message.from_user, "username", None))
+    role = str(_field(admin, "role") or "none") if admin else "none"
+
+    print(f"PANEL DEBUG: user_id={message.from_user.id}, role={role}")
+
+    if admin is None or role not in {"owner", "co_owner", "admin"}:
+        await message.answer("⛔️ Эта команда доступна только администрации.")
+        return
+
+    # Determine panel text and keyboard based on role
+    if role in {"owner", "co_owner"}:
+        # Owner panel: full panel with tickets, rest, stats, and new features
+        ticket = await repo.get_latest_open_ticket_for_user(conn, message.from_user.id)
+        if ticket is not None:
+            ref = str(_field(ticket, "public_ref") or "")
+            panel_text = (
+                f"👑 <b>ПАНЕЛЬ ВЛАДЕЛЬЦА</b>\n\n"
+                f"💬 <b>Активный тикет:</b> #{ref}\n\n"
+                "Выберите раздел ниже:"
+            )
+            markup = owner_panel_keyboard(has_active_ticket=True)
+        else:
+            panel_text = (
+                f"👑 <b>ПАНЕЛЬ ВЛАДЕЛЬЦА</b>\n\n"
+                "Активных тикетов нет. Выберите раздел ниже:"
+            )
+            markup = owner_panel_keyboard(has_active_ticket=False)
+    else:
+        # Admin panel: simplified (no statistics, no managing others' rest)
+        panel_text = (
+            f"⚙️ <b>ПАНЕЛЬ АДМИНА</b>\n\n"
+            "Выберите раздел ниже:"
+        )
+        # Simplified admin keyboard: tickets and refresh only
+        from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+        builder = InlineKeyboardBuilder()
+        builder.row(
+            InlineKeyboardButton(text="📋 Тикеты", callback_data="dash:menu")
+        )
+        builder.row(
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="dash:group:refresh")
+        )
+        markup = builder.as_markup()
+
+    await message.answer(panel_text, reply_markup=markup, parse_mode="HTML")
+
+
+def owner_panel_keyboard(*, has_active_ticket: bool = False) -> InlineKeyboardMarkup:
+    """Главная клавиатура панели владельца с расширенными разделами."""
+    builder = InlineKeyboardBuilder()
+
+    # Row 1: Тикеты и Отдых (всегда)
+    builder.row(
+        InlineKeyboardButton(text="📋 Тикеты", callback_data="owner:admins")
+    )
+    builder.row(
+        InlineKeyboardButton(text="⏸️ Отдых", callback_data="rest:add")
+    )
+
+    # Row 2: Статистика и Управление админами (только для owner)
+    builder.row(
+        InlineKeyboardButton(text="📊 Статистика", callback_data="owner:stats")
+    )
+    builder.row(
+        InlineKeyboardButton(text="👥 Админы", callback_data="owner:admin_list")
+    )
+
+    # Row 3: Новые функции (только для owner)
+    builder.row(
+        InlineKeyboardButton(text="📢 Объявление", callback_data="owner:announce")
+    )
+    builder.row(
+        InlineKeyboardButton(text="📊 Отчет сейчас", callback_data="owner:report_now")
+    )
+
+    # Row 4: Навигация
+    builder.row(
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="owner:menu")
+    )
+
+    return builder.as_markup()

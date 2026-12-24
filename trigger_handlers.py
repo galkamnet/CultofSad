@@ -21,14 +21,13 @@ from aiogram.types import Message
 import repositories as repo
 from config import settings
 from database import get_conn
-from middleware import HasReplyTo, IsAdminCommandAllowed
+from middleware import ADMIN_ROLES, HasReplyTo
+from states import AnnouncementFlow, AwardFlow
 from utils import _field
 
 logger = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 60.0
-
-GROUP_CMD_FORBIDDEN_TEXT = "⛔️ У вас нет права использовать команды в этой группе."
 
 # lower(tag) -> [(admin_internal_id, admin_tg_id, original_tag), ...]
 _trigger_cache: dict[str, list[tuple[int, int, str]]] = {}
@@ -163,49 +162,115 @@ async def process_message_triggers(
     return notified
 
 
+async def _is_announce_input(event: Message, data: dict) -> bool:
+    """Текст ввода /announce: обходит политику админ-группы для этого сценария.
+
+    Ввод /announce в админ-группе должен дойти до обработчика: обычная
+    политика чата не должна отбрасывать это состояние. Разрешаем ровно
+    это состояние и ровно его инициатора; все остальные сообщения
+    обрабатываются обычными правилами.
+    """
+    if event.chat is None or event.from_user is None:
+        return False
+    state = data.get("state")
+    if state is None:
+        return False
+    try:
+        if await state.get_state() != AnnouncementFlow.waiting_announce_text:
+            return False
+        stored = await state.get_data()
+        return int(stored.get("announce_initiator", -1)) == int(event.from_user.id)
+    except Exception:
+        logger.warning("[ANNOUNCE] не удалось проверить FSM-состояние", exc_info=True)
+        return False
+
+
+async def _is_award_input(event: Message, data: dict) -> bool:
+    """Текст причины /award: обходит политику админ-группы для этого сценария.
+
+    Зеркало _is_announce_input: разрешаем ровно состояние waiting_reason и
+    ровно инициатора, чтобы ввод причины /award не отбрасывался политикой
+    чата и не превращал обычное сообщение в FSM-ввод.
+    """
+    if event.chat is None or event.from_user is None:
+        return False
+    state = data.get("state")
+    if state is None:
+        return False
+    try:
+        if await state.get_state() != AwardFlow.waiting_reason:
+            return False
+        stored = await state.get_data()
+        return int(stored.get("issuer_tg_id", -1)) == int(event.from_user.id)
+    except Exception:
+        logger.warning("[AWARD] не удалось проверить FSM-состояние", exc_info=True)
+        return False
+
+
 class TriggerMentionMiddleware(BaseMiddleware):
     """Outer middleware: триггеры, затем политика админ-группы, затем основная логика.
 
-    Политика: в админской группе обычные сообщения (не команды, не ответы на
-    карточки тикетов) не доходят до хендлеров вообще — тикетов из группы
-    создать нельзя. Команды пропускаются только админам; остальным — «нет прав».
-    Ответы админов на карточки тикетов пропускаются: их обрабатывает
-    admin_group_reply. Сообщения вне админ-группы не меняются.
+    Политика: в админской группе модерационные команды от не-админов
+    игнорируются (молчание); тикеты, /help, /pin и прочий функционал
+    работают по своим правам. Админы (включая стажёров) проходят;
+    стажёр получит «Нет прав» при попытке модерации. Не-команды и
+    не-модерационные команды не вызывают «Не знаю такого действия».
+    Сообщения вне админ-группы не меняются.
     """
 
     async def __call__(self, handler: Any, event: Any, data: dict[str, Any]) -> Any:
         bot = data.get("bot")
+        announce_input = False
+        award_input = False
+        allowed = True
         if isinstance(event, Message) and bot is not None:
-            try:
-                await process_message_triggers(event, bot)
-            except Exception:
-                logger.warning("[TRIGGERS] middleware processing failed", exc_info=True)
-            if not await _admin_group_policy(event):
-                return None  # сообщение сознательно отбрасывается
+            announce_input = await _is_announce_input(event, data)
+            award_input = await _is_award_input(event, data)
+            if not announce_input and not award_input:
+                # Триггеры обслуживаем до политики: упоминание должно
+                # уведомить админа даже если отправитель не админ.
+                try:
+                    await process_message_triggers(event, bot)
+                except Exception:
+                    logger.warning("[TRIGGERS] middleware processing failed", exc_info=True)
+                allowed = await _admin_group_policy(event)
+                if not allowed:
+                    return None
+            else:
+                allowed = await _admin_group_policy(event)
+                if not allowed and not (announce_input or award_input):
+                    return None
+        if not allowed and not announce_input and not award_input:
+            return None
         return await handler(event, data)
 
 
 async def _admin_group_policy(event: Message) -> bool:
-    """True — сообщение можно отдавать хендлерам; False — отбросить в тишину."""
+    """True — сообщение можно отдавать хендлерам; False — отбросить в тишину.
+
+    Не-админа блокируем только для модерационных команд (/warn, варн @user...):
+    иначе тикеты, /help, /pin и прочий функционал группы должны работать.
+    Админы (включая стажёров) проходят: стажёр получит «Нет прав» от модерации.
+    """
     chat = event.chat
     if chat is None or int(chat.id) != int(settings.admin_group_id):
         return True
-    text = str(event.text or "")
-    if not text.startswith("/"):
-        # Только ответы на карточки тикетов (ответы админов пользователям).
-        return event.reply_to_message is not None
-    if event.from_user is not None and int(event.from_user.id) in settings.owner_ids:
+    if event.from_user is None:
         return True
     try:
-        is_admin = bool(await IsAdminCommandAllowed()(event))
+        from handlers.moderation_commands import is_moderation_command_message
     except Exception:
-        logger.warning("[GROUP] admin check failed", exc_info=True)
-        is_admin = False
-    if not is_admin:
-        # Неадмин пишет команду в группе: мягкий отказ, тикет/меню не создаём.
+        is_moderation_command_message = None
+    if is_moderation_command_message is not None and is_moderation_command_message(event):
+        if int(event.from_user.id) in settings.owner_ids:
+            return True
         try:
-            await event.answer(GROUP_CMD_FORBIDDEN_TEXT)
-        except Exception:
-            logger.warning("[GROUP] cannot refuse command", exc_info=True)
-        return False
+            conn = get_conn()
+        except RuntimeError:
+            return False
+        admin = await repo.get_admin_by_tg_id(conn, int(event.from_user.id))
+        if admin is None or not _field(admin, "is_active", 1):
+            return False
+        return _field(admin, "role") in ADMIN_ROLES
+    # Обычный чат/тикет/помощь — не модерационная команда, не блокируем.
     return True

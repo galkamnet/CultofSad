@@ -16,30 +16,78 @@ from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, Router
 from aiogram.fsm.storage.memory import MemoryStorage
 
+from announce import router as announce_router
 from config import settings
+from handlers.dashboard_admin import router as dashboard_admin_router
+from handlers.moderation_commands import (
+    register_commands,
+    router as moderation_commands_router,
+)
+from handlers.natural_moderation import router as natural_moderation_router
+from handlers.group_dashboard import router as group_dashboard_router
+from handlers.owner_dashboard import router as dashboard_router
+from handlers.weekly_report import router as weekly_report_router
+from handlers.weekly_report import weekly_admin_report_task
+from handlers.triggers import (
+    AdminTriggerMiddleware,
+    router as triggers_router,
+)
 from database import close_db, create_tables, get_conn, init_db, seed_default_data
 import repositories as repo
-from handlers import admin_router, user_router
+import runtime
+from dnd_handlers import dnd_expiry_task, router as dnd_router
+from feedback_handlers import router as feedback_router
+from handlers import admin_router, sync_ticket_card_keyboards, user_router
+from help_handlers import router as help_router
+from meeting import MeetingActivityMiddleware, meeting_worker, router as meeting_router
+from middlewares.sos_blocker import SOS_BLOCKER
+from sos_manager import SOS_COOLDOWN_SECONDS
 from admin_handlers import router as admin_panel_router
 from broadcast_handlers import router as broadcast_router
 from health_handlers import router as health_router
+from lock_chat_handlers import LockBlockMiddleware, router as lock_chat_router
 from health_monitor import get_health_monitor
+from hotkeys import router as hotkeys_router
 from inactive_tickets import inactive_tickets_task
 from inactive_tickets import router as inactive_router
-from moderation_handlers import router as moderation_router
+from schedule_handlers import router as schedule_router
+from resources_handlers import router as resources_router
+from priority import priority_escalation_task
 from norm_report import run_weekly_norm_report
 from owner_handlers import router as owner_router
 from pin_handlers import router as pin_router
 from rp_handlers import router as rp_router
+from search_handlers import router as search_router
 from shadow_handlers import router as shadow_router, shadow_task
+from rewards_handlers import router as rewards_router
 from summons import summons_worker
 from summons_handlers import router as summons_router
+from training import registry as training_registry
+from training import router as training_router
 from trigger_handlers import TriggerMentionMiddleware, refresh_trigger_cache
+from whisper_handlers import router as whisper_router, whisper_expiry_task
+
+# Регистрируем публичные хендлеры модерации (/warn, /mute, /ban и синонимы).
+# Работают только в группе (фильтр IsGroupChat), ЛС-версии не регистрируются.
+register_commands(moderation_commands_router)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# Некоторые модули (health_monitor) добавляют свои обработчики в root при импорте,
+# из-за чего basicConfig ниже может не создать консольный обработчик — тогда
+# бот работает, но молчит в консоли. Добавляем stderr-вывод явно, если его нет.
+_root_logger = logging.getLogger()
+if not any(
+    isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler)
+    for handler in _root_logger.handlers
+):
+    _console = logging.StreamHandler()
+    _console.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    _root_logger.addHandler(_console)
 logger = logging.getLogger(__name__)
 
 
@@ -54,24 +102,65 @@ def _detach_router(router: Router) -> None:
 def build_dispatcher() -> Dispatcher:
     """Собирает диспетчер с роутерами бота."""
     dispatcher = Dispatcher(storage=MemoryStorage())
-    for router in (
+    routers = (
+        moderation_commands_router,
+        lock_chat_router,
+        dashboard_router,
+        group_dashboard_router,
+        weekly_report_router,
+        whisper_router,
+        rewards_router,
+        announce_router,
+        triggers_router,
+        help_router,
+        resources_router,
+        hotkeys_router,
         pin_router,
+        feedback_router,
         owner_router,
         shadow_router,
         inactive_router,
         summons_router,
+        meeting_router,
         admin_panel_router,
+        schedule_router,
         broadcast_router,
         health_router,
+        dnd_router,
+        search_router,
         rp_router,
-        moderation_router,
+        natural_moderation_router,
         admin_router,
+        training_router,
         user_router,
-    ):
+    )
+    # Технический режим — самый внешний слой, ДО всех роутеров и мидлварей.
+    # Вешаем на dp.update (корневой наблюдатель), а не на message/callback:
+    # так перехватывается любой тип апдейта, и событие приходит как Update,
+    # что совпадает с ожиданиями мидлвари. Регистрация на суб-наблюдателях
+    # передавала бы Message/CallbackQuery и роняла блокировку AttributeError.
+    dispatcher.update.outer_middleware(SOS_BLOCKER)
+    logger.info(
+        "[SOS] жёсткий блок включён: dp.update -> SosBlockerMiddleware, кулдаун=%s c",
+        SOS_COOLDOWN_SECONDS,
+    )
+
+    for router in routers:
         _detach_router(router)
         dispatcher.include_router(router)
+    dispatcher.message.outer_middleware(LockBlockMiddleware())
+    dispatcher.message.outer_middleware(AdminTriggerMiddleware())
     dispatcher.message.outer_middleware(TriggerMentionMiddleware())
+    dispatcher.message.outer_middleware(MeetingActivityMiddleware())
     return dispatcher
+
+
+async def _sync_ticket_cards_safe(bot: Bot) -> None:
+    """Одноразово обновляет клавиатуры существующих карточек (кнопка «История»)."""
+    try:
+        await sync_ticket_card_keyboards(bot, get_conn())
+    except Exception:
+        logger.exception("[HISTORY] Не удалось обновить клавиатуры карточек")
 
 
 async def daily_archive_task(bot: Bot) -> None:
@@ -235,63 +324,73 @@ async def run_init_db() -> None:
     print(f"Database initialized successfully at {settings.database_path}. Ready for bot logic.")
 
 
+def _spawn_workers(bot: Bot) -> list[asyncio.Task]:
+    """Создаёт все фоновые задачи. Отдельно, чтобы их можно было перезапустить."""
+    monitor = get_health_monitor()
+    return [
+        monitor.register_task(
+            "summons", summons_worker(bot), tick_interval=30.0
+        ),
+        monitor.register_task(
+            "archive", daily_archive_task(bot), tick_interval=3600.0
+        ),
+        monitor.register_task(
+            "norm", weekly_norm_task(bot), tick_interval=3600.0
+        ),
+        monitor.register_task(
+            "weekly_admin_report",
+            weekly_admin_report_task(bot),
+            tick_interval=3600.0,
+        ),
+        monitor.register_task(
+            "rest", rest_registry_task(bot), tick_interval=60.0
+        ),
+        monitor.register_task(
+            "dnd", dnd_expiry_task(bot), tick_interval=300.0
+        ),
+        monitor.register_task(
+            "inactive", inactive_tickets_task(bot), tick_interval=900.0
+        ),
+        monitor.register_task(
+            "whispers", whisper_expiry_task(bot), tick_interval=60.0
+        ),
+        monitor.register_task(
+            "priority_escalation", priority_escalation_task(bot), tick_interval=60.0
+        ),
+        monitor.register_task(
+            "shadow", shadow_task(bot), tick_interval=10.0
+        ),
+        monitor.register_task(
+            "meeting", meeting_worker(bot), tick_interval=30.0
+        ),
+        asyncio.create_task(monitor.run_periodic(bot, interval=300.0)),
+        asyncio.create_task(_sync_ticket_cards_safe(bot)),
+    ]
+
+
 async def run_bot() -> None:
     """Инициализирует БД и запускает polling."""
     conn = await init_db()
     try:
         await create_tables(conn)
         await seed_default_data(conn)
+        try:
+            await training_registry.load_all()
+        except Exception:
+            logger.exception("Не удалось загрузить статусы стажёров в память")
         await refresh_trigger_cache(conn)
         bot = Bot(settings.bot_token)
         dispatcher = build_dispatcher()
         monitor = get_health_monitor()
         monitor.set_bot(bot)
-        worker_task = monitor.register_task(
-            "summons", summons_worker(bot), tick_interval=30.0
-        )
-        archive_task = monitor.register_task(
-            "archive", daily_archive_task(bot), tick_interval=3600.0
-        )
-        norm_task = monitor.register_task(
-            "norm", weekly_norm_task(bot), tick_interval=3600.0
-        )
-        rest_task = monitor.register_task(
-            "rest", rest_registry_task(bot), tick_interval=60.0
-        )
-        inactive_task = monitor.register_task(
-            "inactive", inactive_tickets_task(bot), tick_interval=900.0
-        )
-        shadow_bg_task = monitor.register_task(
-            "shadow", shadow_task(bot), tick_interval=10.0
-        )
-        health_monitor_task = asyncio.create_task(
-            monitor.run_periodic(bot, interval=300.0)
-        )
+        runtime.bind(dispatcher, bot, worker_factory=lambda: _spawn_workers(bot))
+        runtime.start_workers()
         try:
             await bot.delete_webhook(drop_pending_updates=True)
             logger.info("Бот запущен, начинаю polling…")
-            await dispatcher.start_polling(
-                bot,
-                allowed_updates=["message", "callback_query"],
-            )
+            await runtime.polling_loop(dispatcher, bot)
         finally:
-            worker_task.cancel()
-            archive_task.cancel()
-            norm_task.cancel()
-            rest_task.cancel()
-            inactive_task.cancel()
-            shadow_bg_task.cancel()
-            health_monitor_task.cancel()
-            await asyncio.gather(
-                worker_task,
-                archive_task,
-                norm_task,
-                rest_task,
-                inactive_task,
-                shadow_bg_task,
-                health_monitor_task,
-                return_exceptions=True,
-            )
+            await runtime.stop_workers()
             await bot.session.close()
     finally:
         await close_db()

@@ -561,7 +561,7 @@ class InactiveTicketsTest(unittest.IsolatedAsyncioTestCase):
             and int(getattr(call, "message_id", 0)) == CARD_ID
         ]
         self.assertEqual(len(card_edits), 1)
-        self.assertIn("Статус: Закрыт", str(card_edits[0].text))
+        self.assertIn("Статус: ⚪ Закрыт", str(card_edits[0].text))
         self.assertIsNone(getattr(card_edits[0], "reply_markup", "missing"))
 
         # Состояние неактивности сброшено.

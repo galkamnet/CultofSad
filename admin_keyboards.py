@@ -8,6 +8,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from utils import _field
+from ticket_format import ticket_user_name
+from priority import priority_emoji
 
 ADMIN_TICKETS_PAGE_SIZE = 5
 STATS_PERIODS = ("day", "week", "month", "all_time")
@@ -51,7 +53,15 @@ def tickets_keyboard(rows: Any, *, page: int, total_pages: int) -> InlineKeyboar
     for row in rows or []:
         status = str(_field(row, "status", "open"))
         date_value = _field(row, "last_message_at") or _field(row, "created_at") or "—"
-        label = f"{markers.get(status, '⚪')} {_field(row, 'public_ref')} • {_field(row, 'category_name')} • {str(date_value)[:10]}"
+        try:
+            priority = int(_field(row, "priority", 0) or 0)
+        except (TypeError, ValueError):
+            priority = 0
+        label = (
+            f"{priority_emoji(priority)} {markers.get(status, '⚪')} "
+            f"{ticket_user_name(row)} • {_field(row, 'category_name')} • "
+            f"{str(date_value)[:10]}"
+        )
         builder.row(_button(label, f"ap:ticket:{_field(row, 'id')}"))
     nav: list[InlineKeyboardButton] = []
     if page > 0:

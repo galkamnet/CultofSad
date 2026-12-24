@@ -40,18 +40,20 @@ GROUP = -1001234567890
 
 
 class TestRPCatalog(unittest.TestCase):
-    def test_catalog_size_and_categories(self) -> None:
-        self.assertGreaterEqual(len(ACTIONS), 120)
+    def test_catalog_matches_current_actions(self) -> None:
+        self.assertEqual(len(ACTIONS), 8)
+        self.assertEqual(
+            {action.slug for action in ACTIONS},
+            {"kiss", "hug", "hit", "pan_kill", "gift", "kneel", "walk", "read_book"},
+        )
         self.assertEqual(
             set(CATEGORIES),
             {
                 "Дружба и эмоции",
-                "Подарки и забота",
-                "Приключения и фэнтези",
-                "Магия и космос",
-                "Весёлые действия",
-                "Театральные и фэнтезийные «тёмные» действия",
                 "Отношения",
+                "Весёлые действия",
+                "Подарки и забота",
+                "Приключения",
             },
         )
 
@@ -244,10 +246,20 @@ class TestRPDispatcher(unittest.IsolatedAsyncioTestCase):
         cursor = await self.conn.execute("SELECT action FROM rp_actions ORDER BY id DESC LIMIT 1")
         self.assertEqual((await cursor.fetchone())[0], "hug")
 
-        # Unknown short action in admin-to-admin reply.
+        # Unknown chat text in an admin-to-admin reply must stay silent
+        # (no "Не знаю такого действия" spam).
         self.session.clear()
         await self._group_reply(ADMIN_A, ADMIN_B, "непонятноедействие")
-        self.assertTrue(any("Не знаю такого действия" in t for t in self.session.texts()), self.session.texts())
+        self.assertFalse(
+            any("Не знаю такого действия" in t for t in self.session.texts()),
+            self.session.texts(),
+        )
+        self.session.clear()
+        await self._group_reply(ADMIN_A, ADMIN_B, "Сюдаааа")
+        self.assertFalse(
+            any("Не знаю такого действия" in t for t in self.session.texts()),
+            self.session.texts(),
+        )
 
         # Regular user gets admin-only message for a known RP word.
         self.session.clear()
@@ -256,16 +268,12 @@ class TestRPDispatcher(unittest.IsolatedAsyncioTestCase):
             any("доступна только администраторам" in t for t in self.session.texts()), self.session.texts()
         )
 
-        # Consent action: A proposes, B accepts via inline button.
+        # Base action: kiss executes directly (no consent step in the 4-action core).
         self.session.clear()
         await self._group_reply(ADMIN_A, ADMIN_B, "поцеловать", username="BetaUser")
-        accept_data = next((d for d in self.session.callback_datas() if d.startswith("rp:accept_action:")), None)
-        self.assertIsNotNone(accept_data, self.session.callback_datas())
-        self.session.clear()
-        await self._callback(ADMIN_B, accept_data, username="BetaUser")
         joined = "\n".join(self.session.texts())
-        self.assertIn("#Alpha целует #Beta в щёку", joined)
-        self.assertTrue(any("Действие выполнено" in t for t in self.session.answers()), self.session.answers())
+        self.assertIn("#Alpha целует #Beta", joined)
+        self.assertFalse([d for d in self.session.callback_datas() if d.startswith("rp:accept_action:")])
 
         # Bond creation via reply + button acceptance.
         self.session.clear()
@@ -287,6 +295,35 @@ class TestRPDispatcher(unittest.IsolatedAsyncioTestCase):
         await self._group_reply(ADMIN_B, ADMIN_A, "разорвать связь", username="AlphaUser")
         bond = await repo.get_bond_by_id(self.conn, bond_id)
         self.assertEqual(bond["status"], "ended")
+
+    async def test_actions_and_aliases(self) -> None:
+        by_slug = {action.slug: action for action in ACTIONS}
+        self.assertEqual(
+            set(by_slug),
+            {"kiss", "hug", "hit", "pan_kill", "gift", "kneel", "walk", "read_book"},
+        )
+        hit = by_slug["hit"]
+        kiss = by_slug["kiss"]
+        self.assertFalse(hit.requires_consent)
+        self.assertFalse(kiss.requires_consent)
+        self.assertFalse(by_slug["hug"].requires_consent)
+        self.assertTrue(by_slug["pan_kill"].requires_consent)
+        self.assertTrue(by_slug["kneel"].requires_consent)
+
+        cases = (
+            ("обнять", "hug", "#Alpha обнимает #Beta"),
+            ("уебать", "hit", "#Alpha уебал #Beta"),
+            ("поцеловать", "kiss", "#Alpha целует #Beta"),
+            ("подарить", "gift", "#Alpha дарит подарок #Beta"),
+            ("погулять", "walk", "#Alpha идёт на прогулку с #Beta"),
+        )
+        for text, expected_action, expected_text in cases:
+            self.session.clear()
+            await self._group_reply(ADMIN_A, ADMIN_B, text, username="BetaUser")
+            joined = "\n".join(self.session.texts())
+            self.assertIn(expected_text, joined, text)
+            cursor = await self.conn.execute("SELECT action FROM rp_actions ORDER BY id DESC LIMIT 1")
+            self.assertEqual((await cursor.fetchone())[0], expected_action, text)
 
     async def test_rp_help_and_list(self) -> None:
         self.session.clear()

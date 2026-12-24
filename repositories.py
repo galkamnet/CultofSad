@@ -1416,6 +1416,179 @@ async def get_all_admins_summary(
     return summary
 
 
+def _to_utc_naive(value: datetime) -> datetime:
+    """Приводит datetime к naive UTC (SQLite хранит DATETIME без таймзоны)."""
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+async def get_admins_weekly_report(
+    conn: aiosqlite.Connection,
+    start: datetime,
+    end: datetime,
+) -> list[dict[str, Any]]:
+    """Собирает данные для еженедельной сводки по админам за период [start, end).
+
+    ``start``/``end`` — моменты времени; внутренне приводятся к naive UTC,
+    как хранятся DATETIME-колонки. Возвращает запись по КАЖДОМУ админу
+    таблицы ``admins`` (включая ``is_active = 0``), поэтому неактивные не
+    скрываются. Среднее время ответа — по первому ответу админа в тикете
+    (first admin message - tickets.created_at) по тикетам, где за период
+    был хотя бы один ответ. Варны — выданные админом за период публичные
+    предупреждения из ``user_warnings`` (admin_id = Telegram ID выдавшего).
+    Отдых берётся из ``rest_registry``: там
+    ``admin_id`` хранит ``tg_user_id``, а длина — пересечение
+    [created_at, return_at] с периодом (будущий return_at обрезается по end).
+    """
+    start_utc = _to_utc_naive(start)
+    end_utc = _to_utc_naive(end)
+    start_text = start_utc.strftime("%Y-%m-%d %H:%M:%S")
+    end_text = end_utc.strftime("%Y-%m-%d %H:%M:%S")
+    start_ts = int(start_utc.replace(tzinfo=timezone.utc).timestamp())
+    end_ts = int(end_utc.replace(tzinfo=timezone.utc).timestamp())
+
+    result: list[dict[str, Any]] = []
+    for row in await list_admins_with_categories(conn):
+        admin_id = int(row["id"])
+        tg_user_id = int(row["tg_user_id"])
+
+        messages_count = int(
+            await _fetchval(
+                conn,
+                "SELECT COUNT(*) FROM messages "
+                "WHERE sender_admin_id = ? AND created_at >= ? AND created_at < ?",
+                admin_id,
+                start_text,
+                end_text,
+            )
+            or 0
+        )
+        replies_count = int(
+            await _fetchval(
+                conn,
+                "SELECT COUNT(*) FROM admin_activity_log "
+                "WHERE admin_id = ? AND action_type = 'reply' "
+                "AND created_at >= ? AND created_at < ?",
+                admin_id,
+                start_text,
+                end_text,
+            )
+            or 0
+        )
+        actions_count = int(
+            await _fetchval(
+                conn,
+                "SELECT COUNT(*) FROM admin_activity_log "
+                "WHERE admin_id = ? AND created_at >= ? AND created_at < ?",
+                admin_id,
+                start_text,
+                end_text,
+            )
+            or 0
+        )
+        taken_tickets = int(
+            await _fetchval(
+                conn,
+                "SELECT COUNT(DISTINCT ticket_id) FROM admin_activity_log "
+                "WHERE admin_id = ? AND action_type = 'take_ticket' "
+                "AND ticket_id IS NOT NULL AND created_at >= ? AND created_at < ?",
+                admin_id,
+                start_text,
+                end_text,
+            )
+            or 0
+        )
+        closed_tickets = int(
+            await _fetchval(
+                conn,
+                "SELECT COUNT(*) FROM tickets "
+                "WHERE assigned_admin_id = ? AND status = 'closed' "
+                "AND closed_at >= ? AND closed_at < ?",
+                admin_id,
+                start_text,
+                end_text,
+            )
+            or 0
+        )
+        # Варны, ВЫДАННЫЕ админом за период: user_warnings.admin_id хранит
+        # Telegram ID выдавшего, created_at — unix timestamp (int).
+        warnings_count = int(
+            await _fetchval(
+                conn,
+                "SELECT COUNT(*) FROM user_warnings "
+                "WHERE admin_id = ? AND created_at >= ? AND created_at < ?",
+                tg_user_id,
+                start_ts,
+                end_ts,
+            )
+            or 0
+        )
+
+        reply_rows = await _fetchall(
+            conn,
+            """
+            SELECT t.created_at AS ticket_created, MIN(m.created_at) AS first_reply
+            FROM messages AS m
+            JOIN tickets AS t ON t.id = m.ticket_id
+            WHERE m.sender_admin_id = ? AND m.created_at >= ? AND m.created_at < ?
+            GROUP BY t.id
+            """,
+            admin_id,
+            start_text,
+            end_text,
+        )
+        deltas: list[float] = []
+        for reply_row in reply_rows:
+            ticket_created = _parse_db_datetime(reply_row["ticket_created"])
+            first_reply = _parse_db_datetime(reply_row["first_reply"])
+            if ticket_created is None or first_reply is None:
+                continue
+            seconds = (first_reply - ticket_created).total_seconds()
+            if seconds > 0:
+                deltas.append(seconds)
+        avg_response_minutes = (
+            round(sum(deltas) / len(deltas) / 60, 1) if deltas else None
+        )
+
+        rest_rows = await _fetchall(
+            conn,
+            "SELECT created_at, return_at FROM rest_registry "
+            "WHERE admin_id = ? AND return_at > ? AND created_at < ?",
+            tg_user_id,
+            start_ts,
+            end_ts,
+        )
+        rest_seconds = sum(
+            max(
+                0,
+                min(int(r["return_at"]), end_ts) - max(int(r["created_at"]), start_ts),
+            )
+            for r in rest_rows
+        )
+
+        result.append(
+            {
+                "admin_id": admin_id,
+                "tg_user_id": tg_user_id,
+                "display_tag": row["display_tag"],
+                "role": row["role"],
+                "telegram_username": row["telegram_username"],
+                "is_active": int(row["is_active"] or 0),
+                "is_on_vacation": int(row["is_on_vacation"] or 0),
+                "messages_count": messages_count,
+                "replies_count": replies_count,
+                "actions_count": actions_count,
+                "taken_tickets": taken_tickets,
+                "closed_tickets": closed_tickets,
+                "warnings_count": warnings_count,
+                "avg_response_minutes": avg_response_minutes,
+                "rest_seconds": rest_seconds,
+            }
+        )
+    return result
+
+
 async def _metric_timeline(
     conn: aiosqlite.Connection,
     admin_id: int,
@@ -1644,6 +1817,38 @@ async def count_active_tickets_by_admin(conn: aiosqlite.Connection) -> dict[int,
         """,
     )
     return {int(row["admin_id"]): int(row["cnt"]) for row in rows}
+
+
+async def count_owner_notes(conn: aiosqlite.Connection, owner_id: int) -> int:
+    """Всего заметок владельца (открытых и закрытых)."""
+    value = await _fetchval(
+        conn, "SELECT COUNT(*) FROM owner_notes WHERE owner_id = ?", int(owner_id)
+    )
+    return int(value or 0)
+
+
+async def list_dashboard_rest_records(
+    conn: aiosqlite.Connection, limit: int = 50
+) -> list[aiosqlite.Row]:
+    """Активные записи реестра отдыха с данными админа — для дашбордов.
+
+    admin_id в rest_registry хранит tg_user_id, поэтому join идёт по admins.tg_user_id.
+    """
+    return await _fetchall(
+        conn,
+        """
+        SELECT r.id, r.admin_id, r.admin_name, r.reason, r.return_at, r.notified
+        FROM rest_registry AS r
+        JOIN admins AS a ON a.tg_user_id = r.admin_id
+        WHERE r.notified = 0
+          AND r.attempts < 5
+          AND a.is_active = 1
+          AND a.role IN ('owner', 'co_owner', 'admin')
+        ORDER BY r.return_at ASC, r.id ASC
+        LIMIT ?
+        """,
+        int(limit),
+    )
 
 
 async def count_assigned_tickets(conn: aiosqlite.Connection, admin_id: int) -> int:
@@ -2419,6 +2624,76 @@ async def clear_admin_warning(conn: aiosqlite.Connection, warning_id: int) -> bo
         "UPDATE warnings SET expires_at = ? WHERE id = ?",
         (format_db_datetime(moderation_now()), warning_id),
     )
+    await conn.commit()
+    return cursor.rowcount > 0
+
+
+# --- Публичные варны пользователей (/warn /unwarn в группах) ---
+
+
+async def issue_user_warning(
+    conn: aiosqlite.Connection,
+    *,
+    user_id: int,
+    admin_id: int,
+    reason: str,
+    expires_at: int | None = None,
+) -> aiosqlite.Row:
+    """Создаёт публичное предупреждение пользователя (таблица user_warnings)."""
+    if expires_at is not None:
+        return await _fetchone(
+            conn,
+            """
+            INSERT INTO user_warnings (user_id, admin_id, reason, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            RETURNING *
+            """,
+            int(user_id),
+            int(admin_id),
+            reason,
+            int(expires_at),
+            int(time.time()),
+        )
+    return await _fetchone(
+        conn,
+        """
+        INSERT INTO user_warnings (user_id, admin_id, reason, created_at)
+        VALUES (?, ?, ?, ?)
+        RETURNING *
+        """,
+        int(user_id),
+        int(admin_id),
+        reason,
+        int(time.time()),
+    )
+
+
+async def list_user_warnings(conn: aiosqlite.Connection, user_id: int) -> list[aiosqlite.Row]:
+    """Все варны пользователя, свежие первыми."""
+    return await _fetchall(
+        conn,
+        "SELECT * FROM user_warnings WHERE user_id = ? ORDER BY created_at DESC, id DESC",
+        int(user_id),
+    )
+
+
+async def count_user_warnings(conn: aiosqlite.Connection, user_id: int) -> int:
+    """Число варнов пользователя (для счётчика X/3)."""
+    value = await _fetchval(
+        conn, "SELECT COUNT(*) FROM user_warnings WHERE user_id = ?", int(user_id)
+    )
+    return int(value or 0)
+
+
+async def clear_last_user_warning(conn: aiosqlite.Connection, user_id: int) -> bool:
+    """Удаляет самый свежий варн пользователя. False — варнов нет."""
+    cursor = await conn.execute(
+            "DELETE FROM user_warnings WHERE id = ("
+            " SELECT id FROM user_warnings WHERE user_id = ?"
+            " ORDER BY id DESC LIMIT 1"
+            ")",
+            (int(user_id),),
+        )
     await conn.commit()
     return cursor.rowcount > 0
 
@@ -3755,6 +4030,123 @@ async def get_bot_statistics(conn: aiosqlite.Connection) -> dict[str, int]:
     }
 
 
+async def get_period_statistics(
+    conn: aiosqlite.Connection,
+    start: datetime,
+    end: datetime,
+) -> dict[str, Any]:
+    """Статистика за период [start, end) в naive UTC.
+
+    Используется текстовой командой «статистика»: новые/закрытые тикеты,
+    среднее время первого ответа админа, число админов, ответивших по логу
+    активности, и количество варнов/мутов/банов. Таблицы не создаются:
+    user_warnings, moderation_logs, admin_activity_log, tickets, messages.
+    """
+    start_utc = _to_utc_naive(start)
+    end_utc = _to_utc_naive(end)
+    start_text = start_utc.strftime("%Y-%m-%d %H:%M:%S")
+    end_text = end_utc.strftime("%Y-%m-%d %H:%M:%S")
+    start_ts = int(start_utc.replace(tzinfo=timezone.utc).timestamp())
+    end_ts = int(end_utc.replace(tzinfo=timezone.utc).timestamp())
+
+    new_tickets = int(
+        await _fetchval(
+            conn,
+            "SELECT COUNT(*) FROM tickets WHERE created_at >= ? AND created_at < ?",
+            start_text,
+            end_text,
+        )
+        or 0
+    )
+    closed_tickets = int(
+        await _fetchval(
+            conn,
+            "SELECT COUNT(*) FROM tickets "
+            "WHERE closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?",
+            start_text,
+            end_text,
+        )
+        or 0
+    )
+
+    reply_rows = await _fetchall(
+        conn,
+        """
+        SELECT t.created_at AS ticket_created, MIN(m.created_at) AS first_reply
+        FROM messages AS m
+        JOIN tickets AS t ON t.id = m.ticket_id
+        WHERE m.sender_type = 'admin'
+          AND m.created_at >= ? AND m.created_at < ?
+        GROUP BY t.id
+        """,
+        start_text,
+        end_text,
+    )
+    deltas: list[float] = []
+    for row in reply_rows:
+        ticket_created = _parse_db_datetime(row["ticket_created"])
+        first_reply = _parse_db_datetime(row["first_reply"])
+        if ticket_created is None or first_reply is None:
+            continue
+        seconds = (first_reply - ticket_created).total_seconds()
+        if seconds > 0:
+            deltas.append(seconds)
+    avg_response_minutes = (
+        round(sum(deltas) / len(deltas) / 60, 1) if deltas else None
+    )
+
+    active_admins = int(
+        await _fetchval(
+            conn,
+            "SELECT COUNT(DISTINCT admin_id) FROM admin_activity_log "
+            "WHERE action_type = 'reply' AND created_at >= ? AND created_at < ?",
+            start_text,
+            end_text,
+        )
+        or 0
+    )
+    warnings = int(
+        await _fetchval(
+            conn,
+            "SELECT COUNT(*) FROM user_warnings "
+            "WHERE created_at >= ? AND created_at < ?",
+            start_ts,
+            end_ts,
+        )
+        or 0
+    )
+    mutes = int(
+        await _fetchval(
+            conn,
+            "SELECT COUNT(*) FROM moderation_logs "
+            "WHERE action = 'mute' AND created_at >= ? AND created_at < ?",
+            start_text,
+            end_text,
+        )
+        or 0
+    )
+    bans = int(
+        await _fetchval(
+            conn,
+            "SELECT COUNT(*) FROM moderation_logs "
+            "WHERE action = 'ban' AND created_at >= ? AND created_at < ?",
+            start_text,
+            end_text,
+        )
+        or 0
+    )
+
+    return {
+        "new_tickets": new_tickets,
+        "closed_tickets": closed_tickets,
+        "avg_response_minutes": avg_response_minutes,
+        "active_admins": active_admins,
+        "warnings": warnings,
+        "mutes": mutes,
+        "bans": bans,
+    }
+
+
 async def list_clean_user_tg_ids(conn: aiosqlite.Connection) -> list[int]:
     """Telegram ID чистых пользователей для рассылки."""
     rows = await _fetchall(
@@ -4938,6 +5330,45 @@ async def get_latest_open_ticket_id_for_user(conn: aiosqlite.Connection, user_id
         LIMIT 1
         """,
         user_id,
+    )
+
+
+async def get_latest_open_ticket_for_user(
+    conn: aiosqlite.Connection, user_id: int
+) -> aiosqlite.Row | None:
+    """Возвращает самую свежую незакрытую строку тикета пользователя (или None).
+
+    Нужна для динамического меню /start: даёт public_ref и id активного
+    тикета без второго запроса за деталями.
+    """
+    return await _fetchone(
+        conn,
+        """
+        SELECT *
+        FROM tickets
+        WHERE user_id = ? AND status <> 'closed'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        user_id,
+    )
+
+
+async def list_user_tickets(
+    conn: aiosqlite.Connection, user_id: int, *, limit: int = 10
+) -> list[aiosqlite.Row]:
+    """Последние обращения пользователя (любой статус) для «Мои диалоги»."""
+    return await _fetchall(
+        conn,
+        """
+        SELECT id, public_ref, status, created_at, closed_at
+        FROM tickets
+        WHERE user_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        """,
+        user_id,
+        max(1, int(limit)),
     )
 
 

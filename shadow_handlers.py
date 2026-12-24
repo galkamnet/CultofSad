@@ -209,6 +209,16 @@ async def _send_shadow_media(bot: Bot, chat_id: int, row: Any) -> Any:
         return await bot.send_video(
             chat_id=chat_id, video=media_file_id, caption=caption
         )
+    if kind == "video_note":
+        if caption.strip():
+            await bot.send_message(chat_id=chat_id, text=caption[:TELEGRAM_TEXT_LIMIT])
+        return await bot.send_video_note(
+            chat_id=chat_id, video_note=media_file_id
+        )
+    if kind == "animation":
+        return await bot.send_animation(
+            chat_id=chat_id, animation=media_file_id, caption=caption
+        )
     if kind == "document":
         return await bot.send_document(
             chat_id=chat_id, document=media_file_id, caption=caption

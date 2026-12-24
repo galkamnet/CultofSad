@@ -143,13 +143,11 @@ class AdminGroupPolicyTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Вас позвали в группе" in t for t in texts))
         self.assertEqual(await self._tickets(), before)
 
-    async def test_non_admin_command_in_group_refused(self) -> None:
+    async def test_non_admin_moderation_command_is_silent(self) -> None:
         before = await self._tickets()
         self.session.calls.clear()
-        await self._feed(OUTSIDE_TG, "/start")
-        self.assertEqual(len(self.session.calls), 1, "единственный ответ — отказ в правах")
-        self.assertIn("нет права", self.session.texts()[0].lower())
-        self.assertNotIn("Добро пожаловать", " ".join(self.session.texts()))
+        await self._feed(OUTSIDE_TG, "/warn @user777 Причина")
+        self.assertEqual(self.session.calls, [], "модерационная команда не-админа игнорируется")
         self.assertEqual(await self._tickets(), before)
 
     async def test_admin_command_in_group_still_works(self) -> None:

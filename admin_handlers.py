@@ -16,6 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 import repositories as repo
+from feedback_trigger import schedule_feedback_request
 from shadow_handlers import finalize_shadow_closed_ticket
 from admin_keyboards import (
     ADMIN_TICKETS_PAGE_SIZE,
@@ -32,12 +33,15 @@ from admin_keyboards import (
 from chart_style import CHART_CACHE_VERSION, generate_chart_png
 from config import BASE_DIR, settings
 from database import get_conn
+from training import registry as training_registry
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, normalize_tag_for_storage
 from norm_report import build_my_norm
 from owner_handlers import _format_datetime, format_admin_card
+from rewards import format_earned_rewards_block
 from states import AdminPanelStates
 from utils import _field
+from ticket_format import ticket_headline
 
 logger = logging.getLogger(__name__)
 
@@ -197,25 +201,30 @@ def _whois_card_text(admin: Any, breakdown: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-@router.message(Command("panel_admin"), F.chat.type == ChatType.PRIVATE, IsAdminCommandAllowed())
-async def cmd_panel_admin(message: Message, state: FSMContext) -> None:
-    """/panel_admin — вход в панель администратора (только для ролей из БД)."""
-    await state.clear()
-    if message.from_user is None:
-        return
-    try:
-        conn = get_conn()
-    except RuntimeError:
-        await message.answer("⛔ Access denied")
-        return
-    admin = await _current_admin(conn, message.from_user.id)
-    if admin is None:
-        await message.answer("⛔ Access denied")
-        return
-    await message.answer(
-        "◼ Панель администратора\nВыберите раздел:",
-        reply_markup=admin_main_keyboard(),
-    )
+# УСТАРЕВШИЙ ВХОД: /panel_admin (ЛС) заменён на /dashboard в админ-группе.
+# Хендлер закомментирован, чтобы не конфликтовать с «одним живым сообщением».
+# Старые callback-данные ap:* продолжат работать только для уже открытых
+# сообщений; для входа используйте /dashboard.
+#
+# @router.message(Command("panel_admin"), F.chat.type == ChatType.PRIVATE, IsAdminCommandAllowed())
+# async def cmd_panel_admin(message: Message, state: FSMContext) -> None:
+#     """ /panel_admin — вход в панель администратора (только для ролей из БД). """
+#     await state.clear()
+#     if message.from_user is None:
+#         return
+#     try:
+#         conn = get_conn()
+#     except RuntimeError:
+#         await message.answer("⛔ Access denied")
+#         return
+#     admin = await _current_admin(conn, message.from_user.id)
+#     if admin is None:
+#         await message.answer("⛔ Access denied")
+#         return
+#     await message.answer(
+#         "◼ Панель администратора\nВыберите раздел:",
+#         reply_markup=admin_main_keyboard(),
+#     )
 
 
 @router.message(Command("my_norm"), F.chat.type == ChatType.PRIVATE, IsAdminCommandAllowed())
@@ -238,6 +247,11 @@ async def cmd_my_norm(message: Message) -> None:
         _field(admin, "display_tag"),
         settings.admin_weekly_message_norm,
     )
+    reward_count = await repo.count_user_rewards_by_admin(conn, int(_field(admin, "id")))
+    recent_rewards = await repo.list_user_rewards_by_admin(
+        conn, int(_field(admin, "id")), limit=5
+    )
+    text = text + "\n\n" + format_earned_rewards_block(reward_count, recent_rewards)
     await message.answer(text[:4096])
 
 
@@ -328,8 +342,7 @@ async def _render_tickets(callback: CallbackQuery, conn: Any, admin: Any, page: 
 def _format_ticket_dialog(ticket: Any, messages: Any) -> str:
     assigned_tag = _field(ticket, "assigned_admin_tag")
     lines = [
-        f"◼ Тикет {_field(ticket, 'public_ref')}",
-        f"Категория: {_field(ticket, 'category_name') or _field(ticket, 'category_slug') or '—'}",
+        f"◼ {ticket_headline(ticket, html=False)}",
         f"Статус: {_TICKET_STATUS_LABELS.get(str(_field(ticket, 'status', 'open')), str(_field(ticket, 'status', 'open')))}",
     ]
     if assigned_tag:
@@ -533,6 +546,7 @@ async def admin_panel_callback(callback: CallbackQuery, state: FSMContext, bot: 
                 )
             except Exception:
                 logger.warning("Не удалось уведомить пользователя о закрытии тикета user_id=%s ticket_id=%s", _field(ticket, "user_id"), ticket_id, exc_info=True)
+            schedule_feedback_request(bot, conn, ticket_id)
             await _render_ticket_detail(callback, conn, admin, ticket_id)
             await _answer_callback(callback, "Тикет закрыт.")
         elif action == "stats":
@@ -565,6 +579,14 @@ async def admin_reply_input(message: Message, state: FSMContext, bot: Bot) -> No
     if message.text is not None and message.text.startswith("/"):
         await state.clear()
         await message.answer("Отправка отменена.")
+        return
+    if await training_registry.is_trainee(int(_field(admin, "tg_user_id"))):
+        await state.clear()
+        await message.answer(
+            "Стажёр не может отправлять ответы напрямую. "
+            "Отправьте черновик в группе тикетов (Reply на сообщение тикета) — "
+            "после проверки он дойдёт до пользователя."
+        )
         return
     if not message.text:
         await message.answer("Отправьте текстовый ответ.")
@@ -728,3 +750,107 @@ async def who_am_i_handler(message: Message, bot: Bot) -> None:
 async def who_are_you_handler(message: Message, bot: Bot) -> None:
     """«кто ты [@username|#тег]» или reply — карточка и статистика другого админа."""
     await _send_stats_response(message, bot, mode="other")
+
+
+LIST_GROUP_EMPTY = "😴 Сейчас все заняты или в DND"
+LIST_PRIVATE_HEADER = "📋 <b>Статус команды:</b>"
+_LIST_TRAINEE_SUFFIX = " (стажер)"
+
+
+def _admin_mention(admin: Any) -> str:
+    """@username из профиля, иначе @тег — чтобы админ можно было упомянуть."""
+    username = _field(admin, "telegram_username")
+    if username:
+        return f"@{str(username).lstrip('@')}"
+    return f"@{str(_field(admin, 'display_tag') or 'admin')}"
+
+
+def _admin_status(admin: Any) -> tuple[str, str, bool]:
+    """Возвращает (эмодзи, текст статуса, свободен ли админ).
+
+    Свободен = не в DND, не в отпуске, на дежурстве и без активных тикетов.
+    """
+    if _field(admin, "is_on_vacation", 0):
+        return "🌴", "Отпуск", False
+    if repo.is_dnd_admin_row(admin):
+        until = repo.format_dnd_until_hhmm(_field(admin, "dnd_until"))
+        return "🔕", f"DND до {until}", False
+    ticket_ids = admin.get("active_ticket_ids") or []
+    if ticket_ids:
+        refs = ", ".join(f"#{int(ticket_id)}" for ticket_id in ticket_ids)
+        return "🔴", f"В тикете {refs}", False
+    if _field(admin, "duty_status", "available") != "available":
+        return "🛌", "Не на дежурстве", False
+    return "🟢", "Свободен", True
+
+
+def _format_private_line(admin: Any, emoji: str, status_text: str) -> str:
+    suffix = _LIST_TRAINEE_SUFFIX if _field(admin, "is_trainee", 0) else ""
+    return f"{emoji} {_admin_mention(admin)} ({status_text}){suffix}"
+
+
+def _format_group_line(free_admins: list[Any]) -> str:
+    if not free_admins:
+        return LIST_GROUP_EMPTY
+    parts: list[str] = []
+    for admin in free_admins:
+        mention = _admin_mention(admin)
+        if _field(admin, "is_trainee", 0):
+            mention += _LIST_TRAINEE_SUFFIX
+        parts.append(mention)
+    return f"🟢 На линии: {', '.join(parts)}"
+
+
+@router.message(Command("list"), IsAdminCommandAllowed())
+async def cmd_list(message: Message) -> None:
+    """📋 /list — статус админов.
+
+    В группе показывает только свободных (не в DND/отпуске/на дежурстве и без
+    активных тикетов). В ЛС — полный список со статусами, доступен всем админам,
+    включая стажёров.
+    """
+    if message.from_user is None:
+        return
+    try:
+        conn = get_conn()
+    except RuntimeError:
+        await message.answer("⛔ База данных не инициализирована.")
+        return
+    if await _current_admin(conn, message.from_user.id) is None:
+        await message.answer("⛔ Access denied")
+        return
+
+    admin_rows = await repo.list_admins_with_categories(conn)
+    tickets_by_admin = await repo.list_active_tickets_by_admin(conn)
+    team: list[dict[str, Any]] = []
+    for row in admin_rows:
+        admin_id = int(_field(row, "id"))
+        if not _field(row, "is_active", 1):
+            continue
+        team.append(
+            {
+                "id": admin_id,
+                "display_tag": _field(row, "display_tag"),
+                "telegram_username": _field(row, "telegram_username"),
+                "is_trainee": bool(_field(row, "is_trainee", 0)),
+                "is_on_vacation": bool(_field(row, "is_on_vacation", 0)),
+                "is_dnd_active": bool(_field(row, "is_dnd_active", 0)),
+                "dnd_until": _field(row, "dnd_until"),
+                "duty_status": await repo.get_admin_duty_status(conn, admin_id),
+                "active_ticket_ids": tickets_by_admin.get(admin_id, []),
+            }
+        )
+
+    statuses = [(admin, _admin_status(admin)) for admin in team]
+
+    if message.chat.type == ChatType.PRIVATE:
+        lines = [LIST_PRIVATE_HEADER]
+        lines.extend(
+            _format_private_line(admin, emoji, status_text)
+            for admin, (emoji, status_text, _free) in statuses
+        )
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    free_admins = [admin for admin, (_emoji, _text, free) in statuses if free]
+    await message.answer(_format_group_line(free_admins))

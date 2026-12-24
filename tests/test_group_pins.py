@@ -252,7 +252,7 @@ class GroupPinsTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.session.methods("PinChatMessage"), [])
         texts = " ".join(self.session.texts()).lower()
-        self.assertIn("нет права", texts)
+        self.assertIn("только владелец и совладелец", texts)
         self.assertEqual(self.session.sends_to(USER_TG), [])
 
     async def test_inactive_co_owner_refused(self) -> None:
@@ -260,7 +260,7 @@ class GroupPinsTest(unittest.IsolatedAsyncioTestCase):
         await self._feed(INACTIVE_CO_OWNER_TG, "/pin", reply_to=7006)
 
         self.assertEqual(self.session.methods("PinChatMessage"), [])
-        self.assertIn("нет права", " ".join(self.session.texts()).lower())
+        self.assertIn("только владелец и совладелец", " ".join(self.session.texts()).lower())
 
     # --- приоритет над ответами на тикеты ------------------------------------
 

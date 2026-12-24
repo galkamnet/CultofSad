@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import time
 import tempfile
 import unittest
 from datetime import datetime
@@ -22,11 +23,26 @@ import database  # noqa: E402
 import handlers as handlers_module  # noqa: E402
 import repositories as repo  # noqa: E402
 from config import Settings, settings  # noqa: E402
-from handlers import WELCOME_TEXT, cmd_start, user_router, welcome_become_admin, welcome_create_ticket  # noqa: E402
+from handlers._legacy import _welcome_for_user  # noqa: E402
+from handlers import (  # noqa: E402
+    WELCOME_NEW_TEXT,
+    WELCOME_RETURNING_TEXT,
+    WELCOME_IN_TICKET_TEXT,
+    WELCOME_TEXT,
+    cmd_start,
+    user_router,
+    welcome_become_admin,
+    welcome_create_ticket,
+)
 from keyboards import (  # noqa: E402
     MENU_BECOME_ADMIN_CALLBACK,
+    MENU_CLOSE_TICKET_PREFIX,
+    MENU_CONTINUE_TICKET_CALLBACK,
     MENU_CREATE_TICKET_CALLBACK,
-    welcome_menu_keyboard,
+    MENU_EXHALE_CALLBACK,
+    MENU_MY_DIALOGS_CALLBACK,
+    MENU_SETTINGS_CALLBACK,
+    dynamic_welcome_keyboard,
 )
 from states import TicketCreation  # noqa: E402
 
@@ -62,33 +78,74 @@ def _keyboard_dump(markup):
 
 
 class TestWelcomeKeyboardAndConfig(unittest.TestCase):
-    def test_welcome_keyboard_structure_and_defaults(self) -> None:
+    def test_callback_constants(self) -> None:
         self.assertEqual(MENU_CREATE_TICKET_CALLBACK, "menu:create_ticket")
         self.assertEqual(MENU_BECOME_ADMIN_CALLBACK, "menu:become_admin")
+        self.assertEqual(MENU_SETTINGS_CALLBACK, "menu:settings")
 
-        kb = welcome_menu_keyboard()
+    def test_new_user_keyboard_is_exactly_two_buttons(self) -> None:
+        dump = _keyboard_dump(dynamic_welcome_keyboard(scenario="new"))
         self.assertEqual(
-            _keyboard_dump(kb),
+            dump,
             [
-                [("🎫 Создать обращение", "menu:create_ticket", None)],
-                [
-                    ("📜 Правила сервиса", None, "https://t.me/CULTOFTHESADER/3"),
-                    ("📢 Наш канал", None, "https://t.me/CU666LTssaDD"),
-                ],
-                [("💬 Стать админом", "menu:become_admin", None)],
+                [("💬 Начать разговор", "menu:create_ticket", None)],
+                [("🤫 Просто выдохнуть", "menu:exhale", None)],
+            ],
+        )
+        urls = [
+            btn.url
+            for row in dynamic_welcome_keyboard(scenario="new").inline_keyboard
+            for btn in row
+            if btn.url
+        ]
+        self.assertEqual(urls, [])
+
+    def test_returning_user_keyboard_has_three_actions(self) -> None:
+        dump = _keyboard_dump(dynamic_welcome_keyboard(scenario="returning"))
+        self.assertEqual(
+            dump,
+            [
+                [("💬 Начать разговор", "menu:create_ticket", None)],
+                [("📝 Мои диалоги", "menu:my_dialogs", None)],
+                [("⚙️ Настройки", "menu:settings", None)],
             ],
         )
 
-    def test_welcome_keyboard_custom_urls(self) -> None:
-        kb = welcome_menu_keyboard(
-            channel_url="https://t.me/custom_channel",
-            rules_post_url="https://t.me/custom_channel/99",
+    def test_in_ticket_keyboard_shows_ref_and_only_ticket_controls(self) -> None:
+        dump = _keyboard_dump(
+            dynamic_welcome_keyboard(
+                scenario="in_ticket", ticket_ref="t_abcd1234", ticket_id=42
+            )
         )
-        urls = [btn.url for row in kb.inline_keyboard for btn in row if btn.url]
         self.assertEqual(
-            urls,
-            ["https://t.me/custom_channel/99", "https://t.me/custom_channel"],
+            dump,
+            [
+                [("💬 Продолжить диалог #t_abcd1234", "menu:continue_ticket", None)],
+                [("🛑 Завершить диалог", "menu:close_ticket:42", None)],
+            ],
         )
+
+    def test_admin_and_owner_keyboards_differ(self) -> None:
+        admin = _keyboard_dump(dynamic_welcome_keyboard(scenario="admin"))
+        owner = _keyboard_dump(dynamic_welcome_keyboard(scenario="owner"))
+        self.assertEqual(
+            admin,
+            [
+                [("📋 Тикеты", "dash:menu", None)],
+                [("⏸️ Отдых", "rest:add", None)],
+            ],
+        )
+        self.assertEqual(owner[0], admin[0])
+        self.assertEqual(owner[1], admin[1])
+        self.assertEqual(owner[2], [("📊 Статистика", "menu:owner_stats", None)])
+
+    def test_no_url_buttons_in_any_scenario(self) -> None:
+        for scenario in ("new", "returning", "in_ticket", "admin", "owner"):
+            kb = dynamic_welcome_keyboard(
+                scenario=scenario, ticket_ref="t_x", ticket_id=1
+            )
+            urls = [btn.url for row in kb.inline_keyboard for btn in row if btn.url]
+            self.assertEqual(urls, [], scenario)
 
     def test_config_welcome_defaults(self) -> None:
         cfg = Settings(bot_token="123456789:test-token-for-imports", admin_group_id=-1001)
@@ -140,13 +197,40 @@ class TestWelcomeHandlers(unittest.IsolatedAsyncioTestCase):
         message.answer.assert_awaited_once()
         args, kwargs = message.answer.call_args
         text = args[0] if args else kwargs.get("text", "")
-        self.assertIn("CULT OF THE SAD", text)
-        self.assertIn("Добро пожаловать. Мы здесь, чтобы слушать и помогать анонимно.", text)
+        self.assertEqual(text, WELCOME_NEW_TEXT)
         dump = _keyboard_dump(kwargs["reply_markup"])
-        self.assertEqual(dump[0], [("🎫 Создать обращение", "menu:create_ticket", None)])
-        self.assertEqual(dump[1][0][2], "https://t.me/CULTOFTHESADER/3")
-        self.assertEqual(dump[1][1][2], "https://t.me/CU666LTssaDD")
-        self.assertEqual(dump[2], [("💬 Стать админом", "menu:become_admin", None)])
+        # Новый пользователь: ровно 2 кнопки — начать разговор и выдохнуть.
+        self.assertEqual(dump[0], [("💬 Начать разговор", "menu:create_ticket", None)])
+        self.assertEqual(dump[1], [("🤫 Просто выдохнуть", "menu:exhale", None)])
+        self.assertEqual(len(dump), 2)
+        urls = [
+            btn.url
+            for row in kwargs["reply_markup"].inline_keyboard
+            for btn in row
+            if btn.url
+        ]
+        self.assertEqual(urls, [])
+        self.assertEqual(await self._ticket_count(), 0)
+
+    async def _ticket_count(self) -> int:
+        cursor = await self.conn.execute("SELECT COUNT(*) FROM tickets")
+        row = await cursor.fetchone()
+        return int(row[0])
+
+    async def test_cmd_start_help_group_does_not_create_ticket(self) -> None:
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=9003),
+            text="/start help_group",
+            answer=AsyncMock(),
+        )
+
+        await cmd_start(message)  # type: ignore[arg-type]
+
+        call = message.answer.await_args
+        self.assertIsNotNone(call)
+        text = call.args[0]
+        self.assertIn("перешли из группы", text)
+        self.assertEqual(await self._ticket_count(), 0)
 
     async def test_create_ticket_callback_shows_categories_and_sets_state(self) -> None:
         state = FakeState()
@@ -202,8 +286,11 @@ class TestWelcomeHandlers(unittest.IsolatedAsyncioTestCase):
             for btn in row
             if btn.callback_data
         ]
-        self.assertIn("menu:create_ticket", callbacks)
-        self.assertIn("menu:become_admin", callbacks)
+        self.assertEqual(
+            callbacks,
+            ["menu:create_ticket", "menu:my_dialogs", "menu:settings"],
+        )
+        self.assertNotIn("menu:become_admin", callbacks)
 
     async def test_banned_user_blocked_on_create_ticket(self) -> None:
         await repo.ensure_user(self.conn, 9004)
@@ -343,7 +430,7 @@ class TestWelcomeDispatcherRouting(unittest.IsolatedAsyncioTestCase):
             getattr(m, "text", "") for m in calls if type(m).__name__ == "EditMessageText"
         ]
 
-        self.assertTrue(any("CULT OF THE SAD" in (t or "") for t in send_texts), send_texts)
+        self.assertTrue(any(WELCOME_NEW_TEXT in (t or "") for t in send_texts), send_texts)
         self.assertTrue(
             any("Выберите категорию обращения" in (t or "") for t in edit_texts),
             edit_texts,
@@ -355,6 +442,99 @@ class TestWelcomeDispatcherRouting(unittest.IsolatedAsyncioTestCase):
             ),
             edit_texts,
         )
+
+
+class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="cult_welcome_perf_")
+        self.db_path = Path(self.tmpdir) / "data" / "bot.db"
+        self.conn = await database.init_db(self.db_path)
+        await database.create_tables(self.conn)
+        self._get_conn_patch = patch.object(
+            handlers_module, "get_conn", lambda: self.conn
+        )
+        self._get_conn_patch.start()
+        self.category = await repo.create_category(
+            self.conn, name="Техподдержка", slug="perf_test"
+        )
+        self.returning = await repo.ensure_user(self.conn, 8101)
+        self.in_ticket = await repo.ensure_user(self.conn, 8102)
+        await repo.create_ticket(
+            self.conn,
+            user_id=self.in_ticket["id"],
+            category_id=self.category["id"],
+        )
+        await self.conn.commit()
+
+    async def asyncTearDown(self) -> None:
+        self._get_conn_patch.stop()
+        await database.close_db()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    async def test_scenario_detection_under_100ms(self) -> None:
+        user_row = await repo.get_user_by_tg_id(self.conn, 8102)
+        assert user_row is not None
+        # Прогрев: первый запрос может быть дороже из-за кэшей/планировщика.
+        for _ in range(5):
+            await _welcome_for_user(
+                self.conn, 8102, username=None, user_row=user_row, is_new=False
+            )
+        start = time.perf_counter()
+        for _ in range(100):
+            await _welcome_for_user(
+                self.conn, 8102, username=None, user_row=user_row, is_new=False
+            )
+        avg = (time.perf_counter() - start) / 100
+        self.assertLess(avg, 0.1, f"{avg * 1000:.2f} ms на сценарий")
+
+    async def test_cmd_start_end_to_end_under_100ms(self) -> None:
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=8101),
+            text="/start",
+            answer=AsyncMock(),
+        )
+        for _ in range(5):
+            await cmd_start(message)  # type: ignore[arg-type]
+        start = time.perf_counter()
+        for _ in range(50):
+            await cmd_start(message)  # type: ignore[arg-type]
+        avg = (time.perf_counter() - start) / 50
+        self.assertLess(avg, 0.1, f"{avg * 1000:.2f} ms на /start")
+
+    async def test_admin_and_owner_start_scenarios(self) -> None:
+        admin = await repo.create_admin(
+            self.conn, tg_user_id=8201, display_tag="PerfAdmin", role="admin"
+        )
+        owner = await repo.create_admin(
+            self.conn, tg_user_id=8202, display_tag="PerfOwner", role="owner"
+        )
+        self.assertIsNotNone(admin)
+        self.assertIsNotNone(owner)
+
+        admin_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=8201), text="/start", answer=AsyncMock()
+        )
+        await cmd_start(admin_message)  # type: ignore[arg-type]
+        admin_dump = _keyboard_dump(
+            admin_message.answer.call_args.kwargs["reply_markup"]
+        )
+        self.assertEqual(
+            admin_dump,
+            [
+                [("📋 Тикеты", "dash:menu", None)],
+                [("⏸️ Отдых", "rest:add", None)],
+            ],
+        )
+
+        owner_message = SimpleNamespace(
+            from_user=SimpleNamespace(id=8202), text="/start", answer=AsyncMock()
+        )
+        await cmd_start(owner_message)  # type: ignore[arg-type]
+        owner_dump = _keyboard_dump(
+            owner_message.answer.call_args.kwargs["reply_markup"]
+        )
+        self.assertEqual(len(owner_dump), 3)
+        self.assertEqual(owner_dump[2], [("📊 Статистика", "menu:owner_stats", None)])
 
 
 if __name__ == "__main__":

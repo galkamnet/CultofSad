@@ -19,6 +19,7 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command
 from aiogram.types import Message
+from aiogram.dispatcher.router import Router as RouterType
 
 import repositories as repo
 from config import settings
@@ -324,8 +325,14 @@ async def cmd_unwarn(message: Message, bot: Bot | None = None) -> None:
 
 @router.message(Command("mute"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter(), IsAdminCommandAllowed())
 async def cmd_mute(message: Message, bot: Bot) -> None:
-    """/mute @username [24h|7d] [причина] — мут админа: без взятия тикетов и ответов, его тикеты в пул."""
+    """///mute @username [24h|7d] [причина] — мут админа: без взятия тикетов и ответов, его тикеты в пул."""
+    # Логирование: отслеживаем, ловит ли старый хендлер команды из группы
+    print(f"LEGACY MUTE CAUGHT: chat_type={message.chat.type}, user_id={message.from_user.id if message.from_user else None}")
     if message.from_user is None:
+        return
+    # Если сообщение не из ЛС — немедленно отдаем управление следующему роутеру
+    # (новому moderation_commands), чтобы избежать ошибки «только в LS».
+    if message.chat.type != ChatType.PRIVATE:
         return
     logger.info(
         "[MODERATION] triggered user_id=%s chat_type=%s text=%r",
@@ -703,8 +710,12 @@ async def cmd_moderation_wrong_chat(message: Message) -> None:
                 "Перезапустите бота и попробуйте снова."
             )
         return
+    # Если сообщение не из ЛС — НЕ отвечаем (уже есть новый роутер moderation_commands
+    # для групп, команды будут обработаны им или отклонены правильным способом).
+    # Старый хендлер не должен отдавать ответ «только в LS» в группах.
     if chat_type != ChatType.PRIVATE:
-        await message.answer(
-            "Команды модерации (/warn, /mute, /ban) работают только в личных сообщениях с ботом."
-        )
+        return
+    await message.answer(
+        "Команды модерации (/warn, /mute, /ban) работают только в личных сообщениях с ботом."
+    )
 

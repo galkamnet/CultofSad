@@ -180,12 +180,44 @@ class TicketSpamGuard:
         self._blocked_until.clear()
         self._emergency_at.clear()
 
+    def update_limits(
+        self,
+        *,
+        max_tickets: int,
+        window_seconds: int,
+        block_seconds: int,
+    ) -> None:
+        """Меняет лимиты без рестарта (используется панелью владельца)."""
+        if max_tickets < 1:
+            raise ValueError("max_tickets должен быть >= 1")
+        if window_seconds < 1:
+            raise ValueError("window_seconds должен быть >= 1")
+        if block_seconds < 1:
+            raise ValueError("block_seconds должен быть >= 1")
+        self._max_tickets = max_tickets
+        self._window_seconds = window_seconds
+        self._block_seconds = block_seconds
+
 
 ticket_spam = TicketSpamGuard(
     max_tickets=settings.spam_max_tickets,
     window_seconds=settings.spam_window_minutes * 60,
     block_seconds=settings.spam_block_duration_minutes * 60,
 )
+
+
+def apply_spam_limits(
+    *,
+    max_tickets: int,
+    window_minutes: int,
+    block_minutes: int,
+) -> None:
+    """Применяет новые лимиты анти-спама к работающему guard-объекту."""
+    ticket_spam.update_limits(
+        max_tickets=max_tickets,
+        window_seconds=max(1, int(window_minutes) * 60),
+        block_seconds=max(1, int(block_minutes) * 60),
+    )
 
 
 async def is_spam_exempt(user_id: int) -> bool:
