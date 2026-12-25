@@ -285,10 +285,24 @@ class TicketHistoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(history["quotes"]), 1)
         self.assertLessEqual(len(chr(10).join(history["quotes"])), 200)
 
-    async def test_history_button_in_card_keyboard(self) -> None:
-        for taken in (False, True):
-            buttons = self._buttons(ticket_card_keyboard(42, taken=taken))
-            self.assertIn(("ℹ️ История", "ticket:history:42"), buttons)
+    async def test_card_keyboard_has_three_minimal_buttons(self) -> None:
+        free = self._buttons(ticket_card_keyboard(42))
+        self.assertEqual(
+            free,
+            [
+                ("🟢 В работу", "ticket:take:42"),
+                ("🔴 Завершить", "ticket:close:42"),
+                ("📞 Созвать", "summons:create:42"),
+            ],
+        )
+        taken = self._buttons(ticket_card_keyboard(42, taken=True))
+        self.assertEqual(
+            taken,
+            [
+                ("🔴 Завершить", "ticket:close:42"),
+                ("📞 Созвать", "summons:create:42"),
+            ],
+        )
 
     async def test_handler_edits_card_with_history(self) -> None:
         callback = self._callback(ADMIN_TG, f"ticket:history:{self.current['id']}")
@@ -301,7 +315,10 @@ class TicketHistoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Всего обращений: 5 (включая текущее)", text)
         self.assertIn("> четвёртое", text)
         buttons = self._buttons(getattr(edits[0], "reply_markup", None))
-        self.assertIn(("ℹ️ История", f"ticket:history:{self.current['id']}"), buttons)
+        self.assertNotIn(
+            ("ℹ️ История", f"ticket:history:{self.current['id']}"), buttons
+        )
+        self.assertIn(("🟢 В работу", f"ticket:take:{self.current['id']}"), buttons)
 
     async def test_history_callback_is_idempotent(self) -> None:
         first = self._callback(
@@ -389,7 +406,10 @@ class TicketHistoryTest(unittest.IsolatedAsyncioTestCase):
             if int(getattr(call, "message_id", 0)) == 8801
         )
         buttons = self._buttons(getattr(target, "reply_markup", None))
-        self.assertIn(("ℹ️ История", f"ticket:history:{ticket['id']}"), buttons)
+        self.assertNotIn(
+            ("ℹ️ История", f"ticket:history:{ticket['id']}"), buttons
+        )
+        self.assertIn(("🟢 В работу", f"ticket:take:{ticket['id']}"), buttons)
 
 
 if __name__ == "__main__":

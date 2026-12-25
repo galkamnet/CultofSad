@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS admins (
     dnd_until DATETIME,
     is_dnd_active BOOLEAN DEFAULT 0,
     work_schedule TEXT,
+    admin_tag TEXT UNIQUE,
+    is_on_shift BOOLEAN NOT NULL DEFAULT 0,
+    shift_end_time DATETIME,
     added_by_admin_id INTEGER REFERENCES admins(id),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
@@ -299,6 +302,7 @@ CREATE TABLE IF NOT EXISTS admin_duty_states (
     admin_id INTEGER PRIMARY KEY REFERENCES admins(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'busy', 'off_duty', 'do_not_disturb')),
     available_until DATETIME,
+    started_at DATETIME,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS summons (
@@ -880,6 +884,49 @@ async def _migrate_shadow_watchers(conn: aiosqlite.Connection) -> None:
     await conn.commit()
 
 
+async def _migrate_duty_states(conn: aiosqlite.Connection) -> None:
+    """Добавляет started_at в admin_duty_states для старых БД.
+
+    CREATE TABLE IF NOT EXISTS не меняет существующую таблицу, поэтому
+    колонку достраиваем ALTER TABLE. started_at нужен для длительности
+    смены и для «кто на смене» (явная смена, а не дефолтная доступность).
+    """
+    columns = await _table_columns(conn, "admin_duty_states")
+    if "started_at" not in columns:
+        await conn.execute("ALTER TABLE admin_duty_states ADD COLUMN started_at DATETIME")
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_duty_states_updated ON admin_duty_states(updated_at)"
+    )
+    await conn.commit()
+
+
+async def _migrate_admin_tags(conn: aiosqlite.Connection) -> None:
+    """Добавляет admin_tag / is_on_shift / shift_end_time в admins.
+
+    Тег уникален без учёта регистра (частичный индекс: NULL-ы не конфликтуют,
+    чтобы у админов без публичного тега не было ограничений).
+    """
+    columns = await _table_columns(conn, "admins")
+    additions = {
+        "admin_tag": "TEXT",
+        "is_on_shift": "BOOLEAN NOT NULL DEFAULT 0",
+        "shift_end_time": "DATETIME",
+    }
+    for name, ddl in additions.items():
+        if name not in columns:
+            await conn.execute(f"ALTER TABLE admins ADD COLUMN {name} {ddl}")
+    try:
+        await conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_admin_tag "
+            "ON admins(admin_tag COLLATE NOCASE) WHERE admin_tag IS NOT NULL"
+        )
+    except sqlite3.IntegrityError:
+        logger.warning(
+            "Не удалось создать уникальный индекс admin_tag: возможны дубли значений"
+        )
+    await conn.commit()
+
+
 async def run_migrations(conn: aiosqlite.Connection) -> None:
     """Аддитивные миграции существующей БД без пересоздания таблиц.
 
@@ -895,6 +942,8 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
     """
     await _migrate_rest_registry(conn)
     await _migrate_shadow_watchers(conn)
+    await _migrate_duty_states(conn)
+    await _migrate_admin_tags(conn)
     if "is_active" not in await _table_columns(conn, "admins"):
         await conn.execute("ALTER TABLE admins ADD COLUMN is_active BOOLEAN DEFAULT 1")
     if "is_active" not in await _table_columns(conn, "categories"):
@@ -1038,6 +1087,7 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
             admin_id INTEGER PRIMARY KEY REFERENCES admins(id) ON DELETE CASCADE,
             status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'busy', 'off_duty', 'do_not_disturb')),
             available_until DATETIME,
+            started_at DATETIME,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
         """

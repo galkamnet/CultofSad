@@ -13,7 +13,7 @@ from aiogram.enums import ChatType
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.base import Filter as BaseFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message
 
 import repositories as repo
 from feedback_trigger import schedule_feedback_request
@@ -182,23 +182,86 @@ def format_stats_text(breakdown: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _whois_card_text(admin: Any, breakdown: dict[str, Any]) -> str:
-    lines = [f"👤 Администратор: {format_display_tag(_field(admin, 'display_tag'))}"]
-    username = _field(admin, "telegram_username")
-    if username:
-        lines.append(f"@{str(username).lstrip('@')}")
-    lines.extend(
-        [
-            "",
-            f"Роль: {_field(admin, 'role')}",
-            f"Статус: {'active' if _field(admin, 'is_active', 1) else 'inactive'}",
-            f"Добавлен: {_format_datetime(_field(admin, 'created_at'))}",
-            f"Неактивность: {_field(admin, 'inactive_count', 0) or 'Нет данных'}",
-            "",
-        ]
+def _fmt_avg_minutes(value: float | None) -> str:
+    if value is None:
+        return "—"
+    minutes = int(round(value))
+    return f"{minutes} мин" if minutes >= 1 else "<1 мин"
+
+def format_my_stats_text(
+    stats: dict[str, Any], norm_count: int, period: str
+) -> str:
+    """Полный экран личной статистики админа: объём, качество и норма."""
+    labels = {
+        "day": "День",
+        "week": "Неделя",
+        "month": "Месяц",
+        "all_time": "Всё время",
+    }
+    limit = int(settings.admin_weekly_message_norm)
+    norm_count = int(norm_count)
+    norm_emoji = "✅" if norm_count >= limit else "🔴"
+    rating = stats.get("feedback_rating")
+    rating_text = (
+        f"{float(rating):.2f} / 3" if rating is not None else "—"
     )
-    lines.extend(format_stats_text(breakdown).splitlines())
+    lines = [
+        "📊 Статистика",
+        f"Период: {labels.get(period, period)}",
+        "",
+        "Объем",
+        f"📨 Сообщений: {int(stats.get('messages_count', 0) or 0)}",
+        f"🎫 Взято тикетов: {int(stats.get('tickets_taken', 0) or 0)}",
+        "",
+        "Качество",
+        f"🎫 Закрыто тикетов: {int(stats.get('tickets_closed', 0) or 0)}",
+        f"⏱ Среднее время первого ответа: {_fmt_avg_minutes(stats.get('avg_first_response'))}",
+        f"⭐ Рейтинг отзывов: {rating_text}",
+        "",
+    ]
+    if period != "week":
+        lines.append("Норма считается за текущую неделю.")
+        lines.append("")
+    lines.append(f"Норма: {norm_count}/{limit} {norm_emoji}")
     return "\n".join(lines)
+
+async def _render_stats_screen(
+    callback: CallbackQuery,
+    conn: Any,
+    admin_id: int,
+    period: str,
+    *,
+    back_data: str = "adm:panel",
+) -> None:
+    """Отправляет/редактирует экран личной статистики для конкретного админа."""
+    stats = await repo.get_admin_stats(conn, admin_id, period)
+    norm_count = await repo.get_admin_norm_count(conn, admin_id)
+    text = format_my_stats_text(stats, norm_count, period)
+    keyboard = stats_period_keyboard(
+        None,
+        period=period,
+        back_data=back_data,
+    )
+    await _edit_callback(callback, text, keyboard)
+
+async def _send_stats_message(
+    message: Message,
+    conn: Any,
+    admin_id: int,
+    period: str,
+    *,
+    is_self: bool = True,
+) -> None:
+    """Отправляет экран статистики новым сообщением (для текстовых команд)."""
+    stats = await repo.get_admin_stats(conn, admin_id, period)
+    norm_count = await repo.get_admin_norm_count(conn, admin_id)
+    text = format_my_stats_text(stats, norm_count, period)
+    keyboard = stats_period_keyboard(
+        None if is_self else admin_id,
+        period=period,
+        back_data="adm:panel" if is_self else "ap:menu",
+    )
+    await message.answer(text=text, reply_markup=keyboard)
 
 
 # УСТАРЕВШИЙ ВХОД: /panel_admin (ЛС) заменён на /dashboard в админ-группе.
@@ -388,35 +451,6 @@ async def _render_ticket_detail(callback: CallbackQuery, conn: Any, admin: Any, 
     )
 
 
-async def _send_stats_photo(
-    callback: CallbackQuery,
-    bot: Bot,
-    conn: Any,
-    admin_id: int,
-    period: str,
-    metric: str,
-) -> None:
-    if period not in STATS_PERIOD_LABELS:
-        period = "all_time"
-    if metric not in STATS_METRIC_LABELS:
-        metric = "actions_count"
-    stats = await repo.get_admin_stats(conn, admin_id, period)
-    png = await _get_chart_png(conn, admin_id, period, metric)
-    caption = (
-        f"📊 {STATS_METRIC_LABELS[metric]}\n"
-        f"Период: {STATS_PERIOD_LABELS[period]}\n"
-        f"Сообщений: {stats['messages_count']} | Действий: {stats['actions_count']} | Тикетов взято: {stats['tickets_taken']}"
-    )[:1024]
-    chat_id = callback.message.chat.id if callback.message is not None else callback.from_user.id
-    await bot.send_photo(
-        chat_id=chat_id,
-        photo=BufferedInputFile(png, filename="chart.png"),
-        caption=caption,
-        reply_markup=stats_period_keyboard(None, period=period, metric=metric),
-    )
-    await _answer_callback(callback)
-
-
 def _part_int(parts: list[str], index: int) -> int | None:
     if index >= len(parts):
         return None
@@ -550,9 +584,23 @@ async def admin_panel_callback(callback: CallbackQuery, state: FSMContext, bot: 
             await _render_ticket_detail(callback, conn, admin, ticket_id)
             await _answer_callback(callback, "Тикет закрыт.")
         elif action == "stats":
-            period = parts[2] if len(parts) > 2 and parts[2] in STATS_PERIOD_LABELS else "all_time"
-            metric = parts[3] if len(parts) > 3 and parts[3] in STATS_METRIC_LABELS else "actions_count"
-            await _send_stats_photo(callback, bot, conn, _field(admin, "id"), period, metric)
+            period = parts[2] if len(parts) > 2 and parts[2] in STATS_PERIOD_LABELS else "week"
+            await _render_stats_screen(
+                callback, conn, _field(admin, "id"), period, back_data="adm:panel"
+            )
+        elif action == "stats_admin":
+            target_id = _part_int(parts, 2)
+            period = parts[3] if len(parts) > 3 and parts[3] in STATS_PERIOD_LABELS else "week"
+            if target_id is None:
+                await _answer_callback(callback, "Некорректный ID администратора.", show_alert=True)
+                return
+            target = await repo.get_admin_by_id(conn, target_id)
+            if target is None:
+                await _answer_callback(callback, "Администратор не найден.", show_alert=True)
+                return
+            await _render_stats_screen(
+                callback, conn, target_id, period, back_data="ap:menu"
+            )
         elif action == "profile":
             categories = await repo.list_categories(conn, include_inactive=True)
             selected = set(await repo.get_admin_category_ids(conn, _field(admin, "id")))
@@ -641,7 +689,7 @@ async def admin_reply_input(message: Message, state: FSMContext, bot: Bot) -> No
 
 
 async def _send_stats_response(message: Message, bot: Bot, *, mode: str) -> None:
-    """Единая отправка карточки + графика; при ошибке графика — текстовая сводка."""
+    """Отправляет новый полный экран статистики (без старого графика/карточки)."""
     if message.from_user is None:
         logger.warning("[STATS] triggered without from_user mode=%s", mode)
         return
@@ -671,6 +719,7 @@ async def _send_stats_response(message: Message, bot: Bot, *, mode: str) -> None
     if mode == "self":
         query = None
         target = actor
+        is_self = True
     else:
         _matched, query = parse_who_are_you(message)
         logger.info("[STATS] target query_present=%s mode=%s", bool(query), mode)
@@ -679,6 +728,7 @@ async def _send_stats_response(message: Message, bot: Bot, *, mode: str) -> None
             await message.answer("Используйте формат: 'кто ты @username' или ответьте на сообщение.")
             return
         target = await _resolve_whois_target(conn, message, query)
+        is_self = False
     if target is None:
         logger.warning(
             "[STATS] target not found actor_id=%s mode=%s query_present=%s reply_present=%s",
@@ -698,57 +748,30 @@ async def _send_stats_response(message: Message, bot: Bot, *, mode: str) -> None
     )
 
     # Если запрос о себе и username известен из профиля Telegram — освежаем его в БД.
-    if _field(target, "id") == _field(actor, "id") and message.from_user.username:
+    if is_self and message.from_user.username:
         if _field(target, "telegram_username") != str(message.from_user.username).lstrip("@"):
             updated = await repo.update_admin_username(conn, _field(target, "id"), message.from_user.username)
             if updated is not None:
                 target = updated
 
-    try:
-        breakdown = await repo.get_admin_stats_breakdown(conn, _field(target, "id"))
-    except Exception:
-        logger.exception("[STATS] breakdown fetch failed target_admin_id=%s", _field(target, "id"))
-        breakdown = {
-            period: {"messages": 0, "tickets_taken": 0}
-            for period in ("day", "week", "month", "all_time")
-        }
-    logger.info("[STATS] breakdown fetched target_admin_id=%s breakdown=%s", _field(target, "id"), breakdown)
-
-    card_text = _whois_card_text(target, breakdown)
-    try:
-        png = await _get_chart_png(conn, _field(target, "id"), "all_time", "messages_count")
-        logger.info("[STATS] chart ready target_admin_id=%s bytes=%s", _field(target, "id"), len(png))
-        await bot.send_photo(
-            chat_id=message.chat.id,
-            photo=BufferedInputFile(png, filename="chart.png"),
-            caption=card_text[:1024],
-        )
-        logger.info(
-            "[STATS] response sent actor_id=%s target_admin_id=%s",
-            message.from_user.id,
-            _field(target, "id"),
-        )
-    except Exception:
-        logger.exception(
-            "[STATS] chart/send failed actor_id=%s target_admin_id=%s; falling back to text",
-            message.from_user.id,
-            _field(target, "id"),
-        )
-        try:
-            await message.answer(card_text[:4096])
-        except Exception:
-            logger.exception("[STATS] fallback text also failed actor_id=%s", message.from_user.id)
+    await _send_stats_message(
+        message,
+        conn,
+        _field(target, "id"),
+        "week",
+        is_self=is_self,
+    )
 
 
 @router.message(WhoAmIFilter(), IsAdminCommandAllowed())
 async def who_am_i_handler(message: Message, bot: Bot) -> None:
-    """«кто я» — карточка и статистика самого пользователя."""
+    """«кто я» — полный экран статистики самого пользователя."""
     await _send_stats_response(message, bot, mode="self")
 
 
 @router.message(WhoAreYouFilter(), IsAdminCommandAllowed())
 async def who_are_you_handler(message: Message, bot: Bot) -> None:
-    """«кто ты [@username|#тег]» или reply — карточка и статистика другого админа."""
+    """«кто ты [@username|#тег]» или reply — полный экран статистики другого админа."""
     await _send_stats_response(message, bot, mode="other")
 
 

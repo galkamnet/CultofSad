@@ -21,9 +21,10 @@ os.environ.setdefault("OWNER_IDS", "111,222")
 
 import database  # noqa: E402
 import handlers as handlers_module  # noqa: E402
+import handlers._legacy as legacy_module  # noqa: E402
 import repositories as repo  # noqa: E402
 from config import Settings, settings  # noqa: E402
-from handlers._legacy import _welcome_for_user  # noqa: E402
+from handlers._legacy import _welcome_for_user, _welcome_menu_for_user  # noqa: E402
 from handlers import (  # noqa: E402
     WELCOME_NEW_TEXT,
     WELCOME_RETURNING_TEXT,
@@ -43,6 +44,8 @@ from keyboards import (  # noqa: E402
     MENU_MY_DIALOGS_CALLBACK,
     MENU_SETTINGS_CALLBACK,
     dynamic_welcome_keyboard,
+    get_admin_personal_menu,
+    get_owner_administration_panel,
 )
 from states import TicketCreation  # noqa: E402
 
@@ -83,13 +86,14 @@ class TestWelcomeKeyboardAndConfig(unittest.TestCase):
         self.assertEqual(MENU_BECOME_ADMIN_CALLBACK, "menu:become_admin")
         self.assertEqual(MENU_SETTINGS_CALLBACK, "menu:settings")
 
-    def test_new_user_keyboard_is_exactly_two_buttons(self) -> None:
+    def test_new_user_keyboard_has_three_buttons(self) -> None:
         dump = _keyboard_dump(dynamic_welcome_keyboard(scenario="new"))
         self.assertEqual(
             dump,
             [
                 [("💬 Начать разговор", "menu:create_ticket", None)],
                 [("🤫 Просто выдохнуть", "menu:exhale", None)],
+                [("🟢 Кто на смене?", "adm:who_on_shift", None)],
             ],
         )
         urls = [
@@ -100,7 +104,7 @@ class TestWelcomeKeyboardAndConfig(unittest.TestCase):
         ]
         self.assertEqual(urls, [])
 
-    def test_returning_user_keyboard_has_three_actions(self) -> None:
+    def test_returning_user_keyboard_has_four_actions(self) -> None:
         dump = _keyboard_dump(dynamic_welcome_keyboard(scenario="returning"))
         self.assertEqual(
             dump,
@@ -108,6 +112,7 @@ class TestWelcomeKeyboardAndConfig(unittest.TestCase):
                 [("💬 Начать разговор", "menu:create_ticket", None)],
                 [("📝 Мои диалоги", "menu:my_dialogs", None)],
                 [("⚙️ Настройки", "menu:settings", None)],
+                [("🟢 Кто на смене?", "adm:who_on_shift", None)],
             ],
         )
 
@@ -121,23 +126,35 @@ class TestWelcomeKeyboardAndConfig(unittest.TestCase):
             dump,
             [
                 [("💬 Продолжить диалог #t_abcd1234", "menu:continue_ticket", None)],
-                [("🛑 Завершить диалог", "menu:close_ticket:42", None)],
+                [("📍 Мой тикет", "user:status", None)],
+                [("✅ Закрыть обращение", "menu:close_ticket:42", None)],
+                [("🟢 Кто на смене?", "adm:who_on_shift", None)],
             ],
         )
 
     def test_admin_and_owner_keyboards_differ(self) -> None:
         admin = _keyboard_dump(dynamic_welcome_keyboard(scenario="admin"))
         owner = _keyboard_dump(dynamic_welcome_keyboard(scenario="owner"))
-        self.assertEqual(
-            admin,
-            [
-                [("📋 Тикеты", "dash:menu", None)],
-                [("⏸️ Отдых", "rest:add", None)],
-            ],
-        )
-        self.assertEqual(owner[0], admin[0])
-        self.assertEqual(owner[1], admin[1])
-        self.assertEqual(owner[2], [("📊 Статистика", "menu:owner_stats", None)])
+
+        # Админский личный пульт — только «Моя смена».
+        self.assertEqual(admin, [[("⏱️ Моя смена", "adm:my_shift", None)]])
+        # Владельческое меню — только вход в админ-панель, без «Моя смена».
+        self.assertEqual(owner, [[("⚙️ Администрация", "adm:panel", None)]])
+
+        admin_texts = [row[0] for row in admin]
+        owner_texts = [row[0] for row in owner]
+        self.assertNotIn("Администрация", admin_texts)
+        self.assertNotIn("Моя смена", owner_texts)
+        self.assertNotIn("📋 Тикеты", owner_texts)
+        self.assertNotIn("⏸️ Отдых", owner_texts)
+
+    def test_personal_and_owner_menu_helpers(self) -> None:
+        personal = _keyboard_dump(get_admin_personal_menu())
+        owner_panel = _keyboard_dump(get_owner_administration_panel())
+
+        self.assertEqual(personal, [[("⏱️ Моя смена", "adm:my_shift", None)]])
+        self.assertEqual(owner_panel, [[("⚙️ Администрация", "adm:panel", None)]])
+        self.assertNotIn("Моя смена", [row[0] for row in owner_panel])
 
     def test_no_url_buttons_in_any_scenario(self) -> None:
         for scenario in ("new", "returning", "in_ticket", "admin", "owner"):
@@ -198,18 +215,9 @@ class TestWelcomeHandlers(unittest.IsolatedAsyncioTestCase):
         args, kwargs = message.answer.call_args
         text = args[0] if args else kwargs.get("text", "")
         self.assertEqual(text, WELCOME_NEW_TEXT)
-        dump = _keyboard_dump(kwargs["reply_markup"])
-        # Новый пользователь: ровно 2 кнопки — начать разговор и выдохнуть.
-        self.assertEqual(dump[0], [("💬 Начать разговор", "menu:create_ticket", None)])
-        self.assertEqual(dump[1], [("🤫 Просто выдохнуть", "menu:exhale", None)])
-        self.assertEqual(len(dump), 2)
-        urls = [
-            btn.url
-            for row in kwargs["reply_markup"].inline_keyboard
-            for btn in row
-            if btn.url
-        ]
-        self.assertEqual(urls, [])
+        # /start намеренно отправляет только текст (без клавиатуры);
+        # inline-меню с кнопками восстанавливается после создания тикета.
+        self.assertNotIn("reply_markup", kwargs)
         self.assertEqual(await self._ticket_count(), 0)
 
     async def _ticket_count(self) -> int:
@@ -284,11 +292,15 @@ class TestWelcomeHandlers(unittest.IsolatedAsyncioTestCase):
             btn.callback_data
             for row in kwargs["reply_markup"].inline_keyboard
             for btn in row
-            if btn.callback_data
         ]
         self.assertEqual(
             callbacks,
-            ["menu:create_ticket", "menu:my_dialogs", "menu:settings"],
+            [
+                "menu:create_ticket",
+                "menu:my_dialogs",
+                "menu:settings",
+                "adm:who_on_shift",
+            ],
         )
         self.assertNotIn("menu:become_admin", callbacks)
 
@@ -364,7 +376,6 @@ class TestWelcomeDispatcherRouting(unittest.IsolatedAsyncioTestCase):
                 pass
 
         session = MockSession()
-
         bot = Bot(token="123456789:test-token-for-imports", session=session)
         try:
             dispatcher = Dispatcher(storage=MemoryStorage())
@@ -454,6 +465,10 @@ class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
             handlers_module, "get_conn", lambda: self.conn
         )
         self._get_conn_patch.start()
+        self._legacy_get_conn_patch = patch.object(
+            legacy_module, "get_conn", lambda: self.conn
+        )
+        self._legacy_get_conn_patch.start()
         self.category = await repo.create_category(
             self.conn, name="Техподдержка", slug="perf_test"
         )
@@ -468,6 +483,7 @@ class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         self._get_conn_patch.stop()
+        self._legacy_get_conn_patch.stop()
         await database.close_db()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -489,9 +505,7 @@ class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
 
     async def test_cmd_start_end_to_end_under_100ms(self) -> None:
         message = SimpleNamespace(
-            from_user=SimpleNamespace(id=8101),
-            text="/start",
-            answer=AsyncMock(),
+            from_user=SimpleNamespace(id=8101), text="/start", answer=AsyncMock()
         )
         for _ in range(5):
             await cmd_start(message)  # type: ignore[arg-type]
@@ -501,41 +515,36 @@ class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
         avg = (time.perf_counter() - start) / 50
         self.assertLess(avg, 0.1, f"{avg * 1000:.2f} ms на /start")
 
-    async def test_admin_and_owner_start_scenarios(self) -> None:
-        admin = await repo.create_admin(
+    async def test_start_is_text_only_for_admins_and_owners(self) -> None:
+        await repo.create_admin(
             self.conn, tg_user_id=8201, display_tag="PerfAdmin", role="admin"
         )
-        owner = await repo.create_admin(
+        await repo.create_admin(
             self.conn, tg_user_id=8202, display_tag="PerfOwner", role="owner"
         )
-        self.assertIsNotNone(admin)
-        self.assertIsNotNone(owner)
+        await repo.ensure_user(self.conn, 8201)
+        await repo.ensure_user(self.conn, 8202)
+        await self.conn.commit()
 
-        admin_message = SimpleNamespace(
-            from_user=SimpleNamespace(id=8201), text="/start", answer=AsyncMock()
-        )
-        await cmd_start(admin_message)  # type: ignore[arg-type]
-        admin_dump = _keyboard_dump(
-            admin_message.answer.call_args.kwargs["reply_markup"]
-        )
-        self.assertEqual(
-            admin_dump,
-            [
-                [("📋 Тикеты", "dash:menu", None)],
-                [("⏸️ Отдых", "rest:add", None)],
-            ],
-        )
+        for tg_id in (8201, 8202):
+            message = SimpleNamespace(
+                from_user=SimpleNamespace(id=tg_id), text="/start", answer=AsyncMock()
+            )
+            await cmd_start(message)  # type: ignore[arg-type]
+            # Текст без клавиатуры: меню с кнопками приходит после тикета.
+            self.assertNotIn("reply_markup", message.answer.call_args.kwargs)
 
-        owner_message = SimpleNamespace(
-            from_user=SimpleNamespace(id=8202), text="/start", answer=AsyncMock()
-        )
-        await cmd_start(owner_message)  # type: ignore[arg-type]
-        owner_dump = _keyboard_dump(
-            owner_message.answer.call_args.kwargs["reply_markup"]
-        )
-        self.assertEqual(len(owner_dump), 3)
-        self.assertEqual(owner_dump[2], [("📊 Статистика", "menu:owner_stats", None)])
-
+    async def test_welcome_menu_keyboard_includes_who_on_shift(self) -> None:
+        user = await repo.ensure_user(self.conn, 9010)
+        text, markup, has_active = await _welcome_menu_for_user(self.conn, user)
+        self.assertFalse(has_active)
+        self.assertEqual(text, WELCOME_RETURNING_TEXT)
+        buttons = [
+            (btn.text, btn.callback_data)
+            for row in markup.inline_keyboard
+            for btn in row
+        ]
+        self.assertIn(("🟢 Кто на смене?", "adm:who_on_shift"), buttons)
 
 if __name__ == "__main__":
     unittest.main()

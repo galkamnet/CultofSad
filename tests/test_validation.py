@@ -187,7 +187,9 @@ class HandlerValidationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(ticket_id)
         self.assertIsNone(await self.state.get_state())
-        self.assertTrue(any("Обращение" in answer for answer in message.answers))
+        self.assertTrue(
+            any("Ваш запрос принят" in answer for answer in message.answers)
+        )
 
     async def test_open_ticket_skips_validation_and_appends(self) -> None:
         await repo.ensure_user(self.conn, USER_TG)
@@ -263,7 +265,7 @@ class HandlerValidationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(await self.dp.storage.get_state(key))
         self.assertTrue(
-            any("Обращение" in call.text for call in self.session.sends_to(USER_TG))
+            any("Ваш запрос принят" in call.text for call in self.session.sends_to(USER_TG))
         )
 
 

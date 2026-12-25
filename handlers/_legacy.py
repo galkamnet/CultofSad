@@ -8,6 +8,7 @@ import re
 import secrets
 import string
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any, cast
 
 from aiogram import Bot, F, Router
@@ -15,11 +16,13 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import BaseFilter, Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 import repositories as repo
 from feedback_trigger import schedule_feedback_request
 from shadow_handlers import finalize_shadow_closed_ticket, relay_shadow_message
+from summons_handlers import _initiate_summons
 from schedule_routing import (
     notify_assigned_admin,
     notify_owners_on_fallback,
@@ -33,11 +36,13 @@ from keyboards import (
     MENU_CONTINUE_TICKET_CALLBACK,
     MENU_EXHALE_CALLBACK,
     MENU_MY_DIALOGS_CALLBACK,
+    MENU_MY_TICKET_CALLBACK,
     MENU_OWNER_STATS_CALLBACK,
     MENU_SETTINGS_CALLBACK,
     MENU_STATUS_CALLBACK,
     categories_keyboard,
     dynamic_welcome_keyboard,
+    status_check_keyboard,
     ticket_card_keyboard,
 )
 from ticket_history import collect_user_history, format_history_block
@@ -61,10 +66,10 @@ from validation import (
     log_validation_blocked,
     validate_message_text,
 )
-from middleware import HasReplyTo
+from middleware import HasReplyTo, IsAdminCommandAllowed
 from models import format_display_tag, normalize_tag_for_storage
 from priority import format_priority, log_priority_change
-from states import TicketCreation
+from states import TicketCreation, TransferFlow
 from utils import _field
 
 logger = logging.getLogger(__name__)
@@ -161,6 +166,12 @@ def _display_full_name(user: Any) -> str:
     ]
     full = " ".join(str(part).strip() for part in parts if part and str(part).strip())
     return full or "Пользователь"
+
+
+def _card_display_name(user: Any) -> str:
+    """Только first_name для заголовка карточки; иначе «Аноним»."""
+    first = " ".join(str(getattr(user, "first_name", "") or "").split())
+    return first or "Аноним"
 
 
 async def _ensure_user_from_message(conn: Any, user: Any) -> Any:
@@ -284,25 +295,47 @@ def _admin_reply_prefix(display_tag: str) -> str:
 
 def _ticket_card_text(
     ticket: Any,
-    category_name: str | None = None,
-    access_tags: Any = None,
+    *,
+    preview: str | None = None,
     user_name: str | None = None,
 ) -> str:
     """Текст карточки тикета в админ-группе (HTML, без персональных данных).
 
-    Обёртка над ticket_format.ticket_card_text, чтобы сохранить прежнюю
-    сигнатуру для вызывающего кода и тестов. В заголовке — имя пользователя
-    и категория; public_ref не выводится.
+    Обёртка над ticket_format.ticket_card_text, чтобы сохранить сигнатуру
+    для вызывающего кода и тестов. В заголовке — только first_name;
+    public_ref не выводится.
     """
     return _ticket_card_text_impl(
         ticket,
-        category_name=category_name,
-        access_tags=access_tags,
+        preview=preview,
         user_name=user_name,
     )
 
 
-async def _safe_callback_answer(callback: CallbackQuery, text: str | None = None, *, show_alert: bool = False) -> None:
+async def _ticket_preview(conn: Any, ticket_id: int) -> str:
+    """Первый текст пользователя для строки «Суть» (best-effort)."""
+    try:
+        return await repo.get_ticket_preview(conn, int(ticket_id))
+    except Exception:
+        logger.warning(
+            "Не удалось прочитать превью тикета %s", ticket_id, exc_info=True
+        )
+        return ""
+
+
+def _part_int(parts: list[str], index: int) -> int | None:
+    try:
+        return int(parts[index])
+    except (IndexError, ValueError):
+        return None
+
+
+async def _safe_callback_answer(
+    callback: CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
     try:
         await callback.answer(text=text, show_alert=show_alert)
     except Exception:
@@ -335,9 +368,13 @@ WELCOME_TEXT = (
 )
 
 # Тексты приветствия для динамического меню /start (по сценарию).
-WELCOME_NEW_TEXT = "Привет. Здесь можно выдохнуть. Выбери, что тебе нужно сейчас."
-WELCOME_RETURNING_TEXT = "С возвращением. Как ты?"
-WELCOME_IN_TICKET_TEXT = "Твой диалог #{ref} активен. Я рядом."
+# Все приветственные тексты теперь только текстом (без кнопок).
+WELCOME_NEW_TEXT = "👋 Привет! Я бот поддержки Cult of Sad.\n\nЯ помогу решить твои вопросы быстро и анонимно.\n\n🛠 **Доступные команды:**\n/status — проверить статус твоего тикета\n\n/close — закрыть обращение, если всё решено\n\n💬 **Чтобы создать обращение:** Просто напиши свою проблему текстом прямо сюда.\n\nВыбери команду выше или опиши вопрос словами."
+
+WELCOME_RETURNING_TEXT = "👋 Привет! Я бот поддержки Cult of Sad.\n\nЯ помоги решить твои вопросы быстро и анонимно.\n\n🛠 **Доступные команды:**\n/status — проверить статус твоего тикета\n\n/close — закрыть обращение, если всё решено\n\n💬 **Чтобы создать обращение:** Просто напиши свою проблему текстом прямо сюда.\n\nВыбери команду выше или опиши вопрос словами."
+
+WELCOME_IN_TICKET_TEXT = "👋 Привет! Я бот поддержки Cult of Sad.\n\n🛠 **Доступные команды:**\n/status — проверить статус твоего тикета\n\n/close — закрыть обращение, если всё решено\n\n💬 **Чтобы создать обращение:** Просто напиши свою проблему текстом прямо сюда.\n\nВыбери команду выше или опиши вопрос словами. Твой диалог #{ref} активен."
+
 WELCOME_ADMIN_TEXT = "Панель управления. Выбери раздел:"
 WELCOME_OWNER_TEXT = "Панель владельца. Выбери раздел:"
 
@@ -429,7 +466,7 @@ _NAVIGATION_START_PAYLOADS = frozenset({"help_group"})
 
 @user_router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    """/start: регистрирует пользователя и показывает меню (или тикет по deep link)."""
+    """/start: регистрирует пользователя и показывает приветствие (текст только)."""
     if message.from_user is None:
         return
     conn = get_conn()
@@ -441,7 +478,7 @@ async def cmd_start(message: Message) -> None:
 
     payload = (message.text or "").partition(" ")[2].strip()
 
-    text, markup = await _welcome_for_user(
+    text = await _welcome_for_user(
         conn,
         message.from_user.id,
         username=getattr(message.from_user, "username", None),
@@ -449,7 +486,7 @@ async def cmd_start(message: Message) -> None:
         is_new=is_new,
     )
 
-    await message.answer(text, reply_markup=markup)
+    await message.answer(text)
 
     # Deep-link навигация из справки (/start help_group) не создаёт тикет
     # и не входит в ожидание сообщения. Сюда добавляются новые навигационные
@@ -472,7 +509,7 @@ async def cmd_start(message: Message) -> None:
             )
             return
 
-    # Welcome message already sent above (line 452). No duplicate send.
+    # Welcome message already sent above. No duplicate send.
 
 
 async def _welcome_for_user(
@@ -482,29 +519,22 @@ async def _welcome_for_user(
     username: str | None,
     user_row: Any,
     is_new: bool,
-) -> tuple[str, Any]:
-    """Определяет сценарий /start и возвращает (текст, клавиатуру) без сетевого I/O.
+) -> str:
+    """Возвращает текст приветствия для /start (клавиатура не используется)."""
 
-    Порядок приоритета: активный тикет -> новый -> вернувшийся.
-    Ролевые проверки (owner/admin) удалены: /start показывается одинаково для всех пользователей.
-    """
     active_ticket = await repo.get_latest_open_ticket_for_user(
         conn, _field(user_row, "id")
     )
     if active_ticket is not None:
         ref = str(_field(active_ticket, "public_ref") or "")
-        return WELCOME_IN_TICKET_TEXT.format(ref=ref), dynamic_welcome_keyboard(
-            scenario="in_ticket",
-            ticket_ref=ref,
-            ticket_id=int(_field(active_ticket, "id")),
-        )
+        return WELCOME_IN_TICKET_TEXT.format(ref=ref)
 
     if is_new:
-        return WELCOME_NEW_TEXT, dynamic_welcome_keyboard(scenario="new")
-    return WELCOME_RETURNING_TEXT, dynamic_welcome_keyboard(scenario="returning")
+        return WELCOME_NEW_TEXT
+    return WELCOME_RETURNING_TEXT
 
 
-@user_router.message(Command("status"))
+@user_router.message(Command("status"), F.chat.type != ChatType.PRIVATE)
 async def cmd_status(message: Message) -> None:
     """Для совместимости: то же, что кнопка «📊 Статус обращения»."""
     if message.from_user is None:
@@ -519,6 +549,267 @@ async def cmd_status(message: Message) -> None:
         )
         return
     await message.answer(text, parse_mode="HTML")
+
+
+@user_router.message(Command("status"), F.chat.type == ChatType.PRIVATE)
+async def cmd_status_private(message: Message) -> None:
+    """В ЛС /status — тот же понятный формат, что и /myticket."""
+    await cmd_myticket(message)
+
+
+def _format_wait_time(created_at: str | None) -> str:
+    """Сколько времени назад создан тикет: '15 мин', '2 ч', '3 дн'."""
+    if not created_at:
+        return "—"
+    try:
+        raw = str(created_at).strip().replace("Z", "+00:00")
+        created = datetime.fromisoformat(raw)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        seconds = max(0, int((datetime.now(timezone.utc) - created).total_seconds()))
+    except ValueError:
+        return "—"
+    minutes = seconds // 60
+    if minutes < 1:
+        return "меньше минуты"
+    if minutes < 60:
+        return f"{minutes} мин"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours} ч" if minutes % 60 == 0 else f"{hours} ч {minutes % 60} мин"
+    days = hours // 24
+    return f"{days} дн" if hours % 24 == 0 else f"{days} дн {hours % 24} ч"
+
+
+_ACTIVE_STAGE_LABELS = {
+    "open": "🟢 Новый",
+    "in_progress": "🟡 В работе",
+    "waiting_user": "🟡 Ожидание ответа",
+}
+
+
+async def _active_user_id(conn: Any, tg_user_id: int) -> int | None:
+    user = await repo.get_user_by_tg_id(conn, tg_user_id)
+    return int(_field(user, "id")) if user is not None else None
+
+
+async def _active_ticket_status_text(conn: Any, user_id: int) -> str | None:
+    """Формат /myticket: последний активный тикет или None, если активных нет."""
+    ticket = await repo.get_latest_open_ticket_for_user(conn, user_id)
+    if ticket is None:
+        return None
+    details = await repo.get_ticket_details(conn, int(_field(ticket, "id"))) or ticket
+    ref = html.escape(str(_field(details, "public_ref") or "—"), quote=False)
+    category = html.escape(str(_field(details, "category_name") or "—"), quote=False)
+    status = str(_field(details, "status") or "open")
+    stage = _ACTIVE_STAGE_LABELS.get(status, "🟢 Новый")
+    admin_tag = _field(details, "assigned_admin_tag")
+    if _field(details, "assigned_admin_id") is None:
+        admin_name = "пока не назначен"
+    else:
+        admin_name = str(admin_tag).lstrip("#") if admin_tag else "неизвестен"
+    return (
+        f"📋 Статус вашего обращения\n"
+        f"Тема: {category}\n"
+        f"Этап: {stage}\n"
+        f"Админ: {html.escape(admin_name, quote=False)}\n"
+        f"Время ожидания: {_format_wait_time(_field(details, 'created_at'))}"
+    )
+
+
+async def _refresh_ticket_card(
+    bot: Bot,
+    conn: Any,
+    ticket_id: int,
+    *,
+    taken: bool | None = None,
+) -> None:
+    """Обновляет карточку в админ-группе (текст и, при необходимости, клавиатуру)."""
+    card = await repo.get_ticket_card_message(conn, ticket_id)
+    if card is None:
+        return
+    details = await repo.get_ticket_details(conn, ticket_id)
+    if details is None:
+        return
+    markup = None
+    if taken is not None:
+        markup = ticket_card_keyboard(ticket_id, taken=taken)
+    try:
+        await bot.edit_message_text(
+            chat_id=int(card["tg_group_chat_id"]),
+            message_id=int(card["tg_group_message_id"]),
+            text=_ticket_card_text(
+                details,
+                preview=await _ticket_preview(conn, ticket_id),
+            ),
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.debug("Не удалось обновить карточку тикета %s", ticket_id, exc_info=True)
+
+
+async def _notify_admins_user_closed(bot: Bot, public_ref: str) -> None:
+    try:
+        await bot.send_message(
+            chat_id=settings.admin_group_id,
+            text="🔒 Пользователь закрыл тикет.",
+        )
+    except Exception:
+        logger.warning("Не удалось уведомить админ-группу о закрытии тикета")
+
+
+@user_router.message(Command("myticket"), F.chat.type == ChatType.PRIVATE)
+async def cmd_myticket(message: Message) -> None:
+    """/myticket — статус последнего активного обращения (только ЛС)."""
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    if await repo.is_user_banned(conn, message.from_user.id):
+        return
+    user_id = await _active_user_id(conn, message.from_user.id)
+    if user_id is None:
+        await message.answer("У вас сейчас нет открытых обращений.")
+        return
+    text = await _active_ticket_status_text(conn, user_id)
+    if text is None:
+        await message.answer("У вас сейчас нет открытых обращений.")
+        return
+    await message.answer(text)
+
+
+@user_router.message(Command("close"), F.chat.type == ChatType.PRIVATE)
+async def cmd_close(message: Message, bot: Bot) -> None:
+    """/close — закрыть активное обращение пользователем (только ЛС)."""
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    if await repo.is_user_banned(conn, message.from_user.id):
+        return
+    user_id = await _active_user_id(conn, message.from_user.id)
+    if user_id is None:
+        await message.answer("У вас сейчас нет открытых обращений.")
+        return
+    ticket = await repo.get_latest_open_ticket_for_user(conn, user_id)
+    if ticket is None:
+        await message.answer("У вас сейчас нет открытых обращений.")
+        return
+    ticket_id = int(_field(ticket, "id"))
+    closed = await repo.close_ticket_with_reason(conn, ticket_id, "user_closed")
+    if closed is None:
+        await message.answer("У вас сейчас нет открытых обращений.")
+        return
+    await _refresh_ticket_card(bot, conn, ticket_id, taken=None)
+    await _notify_admins_user_closed(bot, str(_field(closed, "public_ref")))
+    try:
+        sent = await message.answer("✅ Обращение закрыто. Спасибо!")
+        await repo.insert_message(
+            conn,
+            ticket_id=ticket_id,
+            sender_type="system",
+            tg_chat_id=message.chat.id,
+            tg_message_id=sent.message_id,
+            kind="text",
+            text="Обращение закрыто пользователем.",
+        )
+    except Exception:
+        logger.warning(
+            "Не удалось уведомить пользователя о закрытии тикета %s",
+            ticket_id,
+            exc_info=True,
+        )
+
+
+@user_router.callback_query(F.data == MENU_MY_TICKET_CALLBACK)
+async def my_ticket_callback(callback: CallbackQuery) -> None:
+    """Кнопка «📍 Мой тикет» в меню пользователя."""
+    if callback.from_user is None:
+        return
+    conn = get_conn()
+    if await repo.is_user_banned(conn, callback.from_user.id):
+        await _safe_callback_answer(callback)
+        return
+    user_id = await _active_user_id(conn, callback.from_user.id)
+    if user_id is None:
+        await _safe_callback_answer(
+            callback,
+            "У вас сейчас нет открытых обращений.",
+            show_alert=True,
+        )
+        return
+    text = await _active_ticket_status_text(conn, user_id)
+    if text is None:
+        await _safe_callback_answer(
+            callback,
+            "У вас сейчас нет открытых обращений.",
+            show_alert=True,
+        )
+        return
+    await callback.answer()
+    message = callback.message
+    if message is not None and hasattr(message, "answer"):
+        await message.answer(text)
+
+
+@user_router.callback_query(F.data.startswith(MENU_CLOSE_TICKET_PREFIX + ":"))
+async def close_ticket_callback(callback: CallbackQuery) -> None:
+    """Кнопка «✅ Закрыть обращение» в меню пользователя."""
+    if callback.from_user is None or callback.data is None:
+        return
+    parts = callback.data.split(":")
+    ticket_id = _part_int(parts, 2)
+    if ticket_id is None:
+        await _safe_callback_answer(callback, "Некорректный ID тикета.", show_alert=True)
+        return
+    conn = get_conn()
+    if await repo.is_user_banned(conn, callback.from_user.id):
+        await _safe_callback_answer(callback)
+        return
+    ticket = await repo.get_ticket_details(conn, ticket_id)
+    user_id = await _active_user_id(conn, callback.from_user.id)
+    if ticket is None or user_id is None or int(_field(ticket, "user_id")) != user_id:
+        await _safe_callback_answer(
+            callback,
+            "Это обращение не ваше или уже закрыто.",
+            show_alert=True,
+        )
+        return
+    if str(_field(ticket, "status")) == "closed":
+        await _safe_callback_answer(callback, "Обращение уже закрыто.")
+        return
+    closed = await repo.close_ticket_with_reason(conn, ticket_id, "user_closed")
+    if closed is None:
+        await _safe_callback_answer(callback, "Обращение уже закрыто.")
+        return
+    bot = cast(Bot, callback.bot)
+    await _refresh_ticket_card(bot, conn, ticket_id, taken=None)
+    await _notify_admins_user_closed(
+        bot,
+        str(_field(closed, "public_ref")),
+    )
+    await _safe_callback_answer(
+        callback,
+        "✅ Обращение закрыто. Спасибо!",
+    )
+    message = callback.message
+    if message is not None and hasattr(message, "answer"):
+        try:
+            sent = await message.answer("✅ Обращение закрыто. Спасибо!")
+            await repo.insert_message(
+                conn,
+                ticket_id=ticket_id,
+                sender_type="system",
+                tg_chat_id=message.chat.id,
+                tg_message_id=sent.message_id,
+                kind="text",
+                text="Обращение закрыто пользователем.",
+            )
+        except Exception:
+            logger.warning(
+                "Не удалось уведомить пользователя о закрытии тикета %s",
+                ticket_id,
+                exc_info=True,
+            )
 
 
 @user_router.callback_query(F.data == MENU_STATUS_CALLBACK)
@@ -799,7 +1090,6 @@ async def category_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     slug = callback.data.split(":", 1)[1]
     category = await repo.get_category_by_slug(conn, slug)
     if category is None or not _field(category, "is_active", 1):
-        await state.clear()
         text = "Эта категория временно недоступна. Пожалуйста, выберите другую."
         categories = await repo.list_categories(conn)
         keyboard = categories_keyboard(categories) if categories else None
@@ -828,6 +1118,7 @@ async def category_chosen(callback: CallbackQuery, state: FSMContext) -> None:
             ),
         }
     )
+    logger.debug(f"DEBUG CREATE TICKET: category_chosen saved category_id={_field(category, 'id')}")
     await state.set_state(TicketCreation.waiting_message)
 
     text = "Напишите сообщение. Можно отправить текст, фото, видео или документ."
@@ -869,9 +1160,12 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
         return
 
     data = await state.get_data()
+    logger.debug(f"DEBUG CREATE TICKET: state data={data}")
+    logger.debug(f"DEBUG CREATE TICKET: state data from get_state()")
     welcome_message_id = data.get("welcome_message_id")
     welcome_chat_id = data.get("welcome_chat_id")
     category_id = data.get("category_id")
+    logger.debug(f"DEBUG CREATE TICKET: category_id={category_id}, welcome_message_id={welcome_message_id}, welcome_chat_id={welcome_chat_id}")
     if category_id is None:
         await state.clear()
         await _show_categories(message, conn, prefix="Выберите категорию обращения:")
@@ -898,6 +1192,8 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
     # Анти-спам: новые тикеты ограничены, владельцы/co-owner не ограничены.
     user_tg_id = int(message.from_user.id)
     exempt = await is_spam_exempt(user_tg_id)
+    logger.debug(f"DEBUG CREATE TICKET: category_id from state={data.get('category_id')}")
+    logger.debug(f"DEBUG CREATE TICKET: all state data keys={list(data.keys())}")
     if not exempt:
         is_emergency = is_emergency_text(message.text)
         # allow_emergency фиксирует попытку: срочные запросы не чаще раза в 10 минут.
@@ -943,9 +1239,8 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
             chat_id=settings.admin_group_id,
             text=_ticket_card_text(
                 dict(ticket),
-                category_name=data.get("category_name"),
-                access_tags=access_tags,
-                user_name=_display_full_name(message.from_user),
+                preview=content.text or content.caption,
+                user_name=_card_display_name(message.from_user),
             ),
             reply_markup=ticket_card_keyboard(ticket_id),
             parse_mode="HTML",
@@ -1034,9 +1329,8 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
             fresh = result.ticket
             card_text = _ticket_card_text(
                 fresh,
-                category_name=data.get("category_name"),
-                access_tags=access_tags,
-                user_name=_display_full_name(message.from_user),
+                preview=await _ticket_preview(conn, ticket_id),
+                user_name=_card_display_name(message.from_user),
             )
             try:
                 await card.edit_text(
@@ -1071,7 +1365,13 @@ async def user_first_ticket_message(message: Message, state: FSMContext, bot: Bo
         message_id=welcome_message_id,
         chat_id=welcome_chat_id,
     )
-    await message.answer(f"Обращение { _field(ticket, 'public_ref')} создано. Ответ придёт сюда.")
+    await message.answer(
+        "✅ <b>Ваш запрос принят!</b>\n\n"
+        "Мы передали его администраторам. Обычно отвечаем в течение 15 минут.\n\n"
+        "📨 <b>Ответ придет сюда</b>, в этот чат. "
+        "Пожалуйста, не удаляйте сообщения, чтобы мы могли вам ответить.",
+        parse_mode="HTML",
+    )
 
 
 @user_router.message(F.chat.type == ChatType.PRIVATE)
@@ -1171,6 +1471,26 @@ async def user_followup_message(message: Message, bot: Bot) -> None:
         or _display_full_name(message.from_user),
     )
     await repo.mark_ticket_user_followup(conn, ticket_id)
+    # Статус меняется на «В ожидании» — обновляем карточку, чтобы админ видел актуальный статус.
+    fresh = await repo.get_ticket_details(conn, ticket_id)
+    card_message = await repo.get_ticket_card_message(conn, ticket_id)
+    if fresh is not None and card_message is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=int(_field(card_message, "tg_group_chat_id")),
+                message_id=int(_field(card_message, "tg_group_message_id")),
+                text=_ticket_card_text(
+                    fresh,
+                    preview=await _ticket_preview(conn, ticket_id),
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            logger.debug(
+                "Не удалось обновить карточку после ответа пользователя ticket=%s",
+                ticket_id,
+                exc_info=True,
+            )
     try:
         await relay_shadow_message(bot, conn, ticket, content, "user")
     except Exception:
@@ -1370,20 +1690,9 @@ async def _handle_ticket_history(callback: CallbackQuery) -> None:
         return
 
     history = await collect_user_history(conn, int(_field(ticket, "user_id")), ticket_id)
-    access_admins = await repo.get_admins_by_category(
-        conn,
-        int(_field(ticket, "category_id")),
-        include_universal=True,
-    )
-    access_tags = [
-        _field(access_admin, "display_tag")
-        for access_admin in access_admins
-        if _field(access_admin, "is_active", 1)
-    ]
     card_text = _ticket_card_text(
         ticket,
-        category_name=_field(ticket, "category_name"),
-        access_tags=access_tags,
+        preview=await _ticket_preview(conn, ticket_id),
     )
     card_text = f"{card_text}\n\n{format_history_block(history)}"
     markup = ticket_card_keyboard(
@@ -1433,7 +1742,7 @@ async def _handle_ticket_history(callback: CallbackQuery) -> None:
 
 
 async def sync_ticket_card_keyboards(bot: Bot, conn: Any, *, limit: int = 200) -> int:
-    """Добавляет кнопку «ℹ️ История» в клавиатуры уже существующих карточек.
+    """Приводит клавиатуры существующих карточек к минимальному набору.
 
     Выполняется один раз при запуске бота: старые карточки не пересоздаются,
     поэтому их клавиатуру обновляем на месте (текст не трогаем).
@@ -1474,8 +1783,55 @@ async def sync_ticket_card_keyboards(bot: Bot, conn: Any, *, limit: int = 200) -
 
 @admin_router.callback_query(F.data.startswith("ticket:history:"))
 async def ticket_history_callback(callback: CallbackQuery, bot: Bot) -> None:
-    """Кнопка «ℹ️ История» в карточке тикета."""
+    """История тикета по callback (совместимость со старыми карточками)."""
     await _handle_ticket_history(callback)
+
+
+@admin_router.message(Command("history"))
+async def ticket_history_command(message: Message) -> None:
+    """История тикета без кнопки: /history <public_ref>."""
+    if message.from_user is None:
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    ref = parts[1].strip().lstrip("#") if len(parts) > 1 else ""
+    if not ref:
+        await message.answer(
+            "Использование: /history <ID тикета>, например /history t_ab12cd34"
+        )
+        return
+
+    conn = get_conn()
+    admin = await _resolve_admin(conn, message.from_user.id, message.from_user.username)
+    if admin is None:
+        await message.answer("Нет доступа.")
+        return
+
+    ticket = await repo.get_ticket_by_public_ref(conn, ref)
+    if ticket is None:
+        await message.answer("Тикет не найден.")
+        return
+
+    details = await repo.get_ticket_details(conn, int(_field(ticket, "id")))
+    if details is None or not await _admin_can_access_ticket(conn, admin, details):
+        await message.answer("Нет доступа к категории тикета.")
+        return
+
+    history = await collect_user_history(
+        conn, int(_field(details, "user_id")), int(_field(details, "id"))
+    )
+    text = _ticket_card_text(
+        details,
+        preview=await _ticket_preview(conn, int(_field(details, "id"))),
+    )
+    text = f"{text}\n\n{format_history_block(history)}"
+    await message.answer(
+        text,
+        reply_markup=ticket_card_keyboard(
+            int(_field(details, "id")),
+            taken=_field(details, "assigned_admin_id") is not None,
+        ),
+        parse_mode="HTML",
+    )
 
 
 @admin_router.callback_query(F.data.startswith("ticket:"))
@@ -1549,20 +1905,9 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
             ticket_id=ticket_id,
             message_id=getattr(callback.message, "message_id", None),
         )
-        access_admins = await repo.get_admins_by_category(
-            conn,
-            _field(fresh, "category_id"),
-            include_universal=True,
-        )
-        access_tags = [
-            _field(access_admin, "display_tag")
-            for access_admin in access_admins
-            if _field(access_admin, "is_active", 1)
-        ]
         card_text = _ticket_card_text(
             fresh,
-            category_name=_field(fresh, "category_name"),
-            access_tags=access_tags,
+            preview=await _ticket_preview(conn, ticket_id),
         )
         taken = _field(fresh, "assigned_admin_id") is not None
         card_message = callback.message
@@ -1662,20 +2007,10 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
                     exc_info=True,
                 )
 
-        access_admins = await repo.get_admins_by_category(
-            conn,
-            _field(updated, "category_id") or _field(ticket, "category_id"),
-            include_universal=True,
-        )
-        access_tags = [
-            _field(access_admin, "display_tag")
-            for access_admin in access_admins
-            if _field(access_admin, "is_active", 1)
-        ]
+        details = await repo.get_ticket_details(conn, ticket_id) or updated
         card_text = _ticket_card_text(
-            updated,
-            category_name=_field(updated, "category_name"),
-            access_tags=access_tags,
+            details,
+            preview=await _ticket_preview(conn, ticket_id),
         )
         card_message = callback.message
         if card_message is not None and hasattr(card_message, "edit_text"):
@@ -1708,6 +2043,22 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
     if closed is None:
         await _safe_callback_answer(callback, "Тикет уже закрыт.")
         return
+    details = await repo.get_ticket_details(conn, ticket_id)
+    if details is not None:
+        card_text = _ticket_card_text(
+            details,
+            preview=await _ticket_preview(conn, ticket_id),
+        )
+        card_message = callback.message
+        if card_message is not None and hasattr(card_message, "edit_text"):
+            try:
+                await cast(Message, card_message).edit_text(card_text, parse_mode="HTML")
+            except Exception:
+                logger.debug(
+                    "Не удалось обновить текст карточки закрытого тикета %s",
+                    ticket_id,
+                    exc_info=True,
+                )
     await _log_activity_safely(
         conn,
         _field(admin, "id"),
@@ -1730,7 +2081,7 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
             chat_id=user_tg_id,
             text=(
                 "✅ Обращение завершено\n"
-                f"Тикет {public_ref} закрыт администратором. Спасибо за обращение!"
+                "Спасибо за обращение!"
             ),
         )
         await repo.insert_message(
@@ -1748,3 +2099,506 @@ async def ticket_callback(callback: CallbackQuery, bot: Bot) -> None:
 
     await _safe_callback_answer(callback, "Тикет закрыт.")
     await _edit_callback_markup(callback, None)
+
+
+# --- команды админов: /take, /done, /sos, /transfer ------------------------
+
+
+async def _ticket_id_from_group_reply(
+    conn: Any, message: Message
+) -> int | None:
+    if message.reply_to_message is None:
+        return None
+    return await repo.get_ticket_id_by_group_message(
+        conn,
+        group_chat_id=message.chat.id,
+        group_message_id=message.reply_to_message.message_id,
+    )
+
+
+async def _active_assigned_ticket(
+    conn: Any, admin_id: int
+) -> Any | None:
+    tickets = await repo.list_assigned_tickets(conn, admin_id, limit=10)
+    for ticket in tickets:
+        if str(_field(ticket, "status")) != "closed":
+            return ticket
+    return None
+
+
+async def _admin_ticket_from_message(
+    conn: Any,
+    message: Message,
+    admin: Any,
+    *,
+    allow_assigned_fallback: bool = True,
+) -> tuple[Any, int] | None:
+    """Тикет по reply или (если разрешено) активный тикет админа."""
+    if message.reply_to_message is not None:
+        ticket_id = await _ticket_id_from_group_reply(conn, message)
+        if ticket_id is None:
+            return None
+    elif allow_assigned_fallback:
+        ticket = await _active_assigned_ticket(conn, int(_field(admin, "id")))
+        if ticket is None:
+            return None
+        ticket_id = int(_field(ticket, "id"))
+    else:
+        return None
+    details = await repo.get_ticket_details(conn, ticket_id)
+    if details is None:
+        return None
+    if not await _admin_can_access_ticket(conn, admin, details):
+        return None
+    return details, ticket_id
+
+
+async def _notify_user_taken(
+    bot: Bot,
+    conn: Any,
+    ticket: Any,
+    admin: Any,
+) -> bool:
+    tag = str(_field(admin, "display_tag"))
+    text = (
+        f"Ваш тикет взял в работу администратор {format_display_tag(tag)}.\n"
+        f"CULT OF THE SAD ➜ {format_display_tag(tag)}"
+    )
+    user_tg_id = int(_field(ticket, "user_tg_id"))
+    try:
+        sent = await bot.send_message(chat_id=user_tg_id, text=text)
+    except Exception:
+        logger.warning(
+            "Не удалось уведомить пользователя user_id=%s о назначении тикета %s",
+            _field(ticket, "user_id"),
+            _field(ticket, "id"),
+            exc_info=True,
+        )
+        return False
+    try:
+        await repo.insert_message(
+            conn,
+            ticket_id=int(_field(ticket, "id")),
+            sender_type="system",
+            tg_chat_id=user_tg_id,
+            tg_message_id=sent.message_id,
+            kind="text",
+            text=text,
+        )
+    except Exception:
+        logger.warning(
+            "Назначение тикета %s сохранено, но уведомление не записано в историю",
+            _field(ticket, "id"),
+            exc_info=True,
+        )
+    return True
+
+
+async def _execute_transfer(
+    conn: Any,
+    bot: Bot,
+    admin: Any,
+    ticket_id: int,
+    new_admin: Any,
+    reason: str | None,
+    *,
+    tg_chat_id: int,
+    tg_message_id: int,
+) -> str:
+    old = await repo.get_ticket_details(conn, ticket_id)
+    if old is None:
+        return "Тикет не найден."
+    if str(_field(old, "status")) == "closed":
+        return "Тикет уже закрыт."
+    new_admin_id = int(_field(new_admin, "id"))
+    if int(_field(old, "assigned_admin_id") or 0) == new_admin_id:
+        return "Тикет уже назначен этому админу."
+    if not _field(new_admin, "is_active", 1):
+        return "Админ деактивирован."
+    if _field(new_admin, "is_on_vacation") and int(_field(admin, "tg_user_id")) not in settings.owner_ids:
+        return "Админ на отдыхе."
+
+    updated, old_row = await repo.reassign_ticket(conn, ticket_id, new_admin_id)
+    if updated is None:
+        return "Не удалось передать тикет (он мог закрыться)."
+    old_tag = _field(old_row, "assigned_admin_tag") or "не назначен"
+    new_tag = _field(updated, "assigned_admin_tag") or _field(new_admin, "display_tag")
+    history_text = (
+        f"Передача тикета: {old_tag} → {new_tag}. "
+        f"Причина: {reason or 'не указана'}."
+    )
+    try:
+        await repo.insert_message(
+            conn,
+            ticket_id=ticket_id,
+            sender_type="system",
+            tg_chat_id=tg_chat_id,
+            tg_message_id=tg_message_id,
+            kind="text",
+            text=history_text,
+        )
+    except Exception:
+        logger.warning(
+            "Не удалось записать историю передачи тикета %s",
+            ticket_id,
+            exc_info=True,
+        )
+    ref = str(_field(updated, "public_ref") or "")
+    try:
+        await bot.send_message(
+            chat_id=int(_field(new_admin, "tg_user_id")),
+            text=(
+                f"Вам передан тикет #{ref}.\n"
+                f"Причина: {reason or 'не указана'}."
+            ),
+        )
+    except Exception:
+        logger.warning(
+            "Не удалось уведомить нового админа о передаче тикета #%s",
+            ref,
+            exc_info=True,
+        )
+    await _refresh_ticket_card(bot, conn, ticket_id, taken=True)
+    return f"✅ Тикет #{ref} передан {new_tag}."
+
+
+async def _transfer_target_from_username(
+    conn: Any, token: str
+) -> Any | None:
+    return await repo.get_admin_by_telegram_username(conn, token.strip().lstrip("@"))
+
+
+def _transfer_target_error(conn: Any, target: Any, admin: Any) -> str | None:
+    if not _field(target, "is_active", 1):
+        return "Админ деактивирован."
+    if _field(target, "is_on_vacation") and int(_field(admin, "tg_user_id")) not in settings.owner_ids:
+        return "Админ на отдыхе."
+    return None
+
+
+@admin_router.message(Command("take"), F.chat.id == settings.admin_group_id)
+async def admin_take(message: Message, bot: Bot) -> None:
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(
+        conn, message.from_user.id, message.from_user.username
+    )
+    if admin is None:
+        return
+    admin_id = int(_field(admin, "id"))
+    if _field(admin, "is_on_vacation") and message.from_user.id not in settings.owner_ids:
+        await message.reply("Вы на отдыхе: тикеты не берутся.")
+        return
+    if await repo.is_admin_muted(conn, admin_id):
+        await message.reply("Вы временно ограничены (мут): брать тикеты нельзя.")
+        return
+    if await repo.is_dnd_admin(conn, admin_id):
+        await message.reply("Вы в режиме DND: тикет можно взять после /dnd_off.")
+        return
+    resolved = await _admin_ticket_from_message(conn, message, admin)
+    if resolved is None:
+        await message.reply(
+            "Не нашёл тикет. Ответьте на сообщение тикета в админ-группе."
+        )
+        return
+    ticket, ticket_id = resolved
+    if not await _admin_can_access_ticket(conn, admin, ticket):
+        await message.reply("Нет доступа к этому тикету.")
+        return
+    if str(_field(ticket, "status")) == "closed":
+        await message.reply("Тикет уже закрыт.")
+        return
+    assigned = await repo.assign_ticket(conn, ticket_id, admin_id)
+    if assigned is None:
+        current = await repo.get_ticket_details(conn, ticket_id)
+        if current is not None and int(_field(current, "assigned_admin_id") or 0) == admin_id:
+            await message.reply("Тикет уже в работе у вас.")
+        else:
+            current_tag = (
+                _field(current, "assigned_admin_tag")
+                if current is not None
+                else "другим администратором"
+            )
+            await message.reply(
+                f"Тикет уже взят: {format_display_tag(current_tag)}."
+            )
+        return
+    updated = await repo.get_ticket_details(conn, ticket_id) or assigned
+    await _log_activity_safely(
+        conn,
+        admin_id,
+        "take_ticket",
+        ticket_id=ticket_id,
+        message_id=message.message_id,
+    )
+    notified = await _notify_user_taken(bot, conn, updated, admin)
+    await _refresh_ticket_card(bot, conn, ticket_id, taken=True)
+    await message.reply(
+        "✅ Тикет взят в работу."
+        if notified
+        else "Тикет взят в работу, но уведомление пользователю не доставлено."
+    )
+
+
+@admin_router.message(Command("done"), F.chat.id == settings.admin_group_id)
+async def admin_done(message: Message, bot: Bot) -> None:
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(
+        conn, message.from_user.id, message.from_user.username
+    )
+    if admin is None:
+        return
+    resolved = await _admin_ticket_from_message(conn, message, admin)
+    if resolved is None:
+        await message.reply(
+            "Не нашёл тикет. Ответьте на сообщение тикета в админ-группе."
+        )
+        return
+    ticket, ticket_id = resolved
+    if not await _admin_can_access_ticket(conn, admin, ticket):
+        await message.reply("Нет доступа к этому тикету.")
+        return
+    if str(_field(ticket, "status")) == "closed":
+        await message.reply("Тикет уже закрыт.")
+        return
+    closed = await repo.close_ticket_with_reason(conn, ticket_id, "admin_done")
+    if closed is None:
+        await message.reply("Тикет уже закрыт.")
+        return
+    await _log_activity_safely(
+        conn,
+        int(_field(admin, "id")),
+        "close",
+        ticket_id=ticket_id,
+        message_id=message.message_id,
+    )
+    try:
+        await finalize_shadow_closed_ticket(bot, conn, ticket_id)
+    except Exception:
+        logger.exception("SHADOW: не удалось уведомить наблюдателей о закрытии #%s", ticket_id)
+    user_tg_id = int(_field(ticket, "user_tg_id"))
+    ref = str(_field(ticket, "public_ref"))
+    try:
+        sent = await bot.send_message(
+            chat_id=user_tg_id,
+            text=(
+                "✅ Обращение завершено\n"
+                "Спасибо за обращение!"
+            ),
+        )
+        await repo.insert_message(
+            conn,
+            ticket_id=ticket_id,
+            sender_type="system",
+            tg_chat_id=user_tg_id,
+            tg_message_id=sent.message_id,
+            kind="text",
+            text="Тикет закрыт администратором.",
+        )
+    except Exception:
+        logger.warning(
+            "Не удалось уведомить пользователя о закрытии тикета #%s",
+            ref,
+            exc_info=True,
+        )
+    schedule_feedback_request(bot, conn, ticket_id)
+    await _refresh_ticket_card(bot, conn, ticket_id, taken=None)
+    await message.reply(f"✅ Тикет #{ref} закрыт.")
+
+
+@admin_router.message(Command("sos"), F.chat.id == settings.admin_group_id)
+async def admin_sos(message: Message, bot: Bot) -> None:
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(
+        conn, message.from_user.id, message.from_user.username
+    )
+    if admin is None:
+        return
+    resolved = await _admin_ticket_from_message(conn, message, admin)
+    if resolved is None:
+        await message.reply(
+            "Не нашёл тикет. Ответьте на сообщение тикета в админ-группе."
+        )
+        return
+    ticket, _ticket_id = resolved
+    if not await _admin_can_access_ticket(conn, admin, ticket):
+        await message.reply("Нет доступа к этому тикету.")
+        return
+    if str(_field(ticket, "status")) == "closed":
+        await message.reply("Тикет уже закрыт.")
+        return
+    result = await _initiate_summons(
+        bot,
+        conn,
+        initiator_admin=admin,
+        ticket=ticket,
+        reason=None,
+    )
+    await message.reply(result.message)
+
+
+@admin_router.message(Command("transfer"), F.chat.id == settings.admin_group_id)
+async def admin_transfer_start(
+    message: Message, state: FSMContext
+) -> None:
+    if message.from_user is None:
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(
+        conn, message.from_user.id, message.from_user.username
+    )
+    if admin is None:
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    target_token = parts[1].strip() if len(parts) > 1 else None
+    reason = parts[2].strip() if len(parts) > 2 else None
+    resolved = await _admin_ticket_from_message(conn, message, admin)
+    if resolved is None:
+        await message.reply(
+            "Не нашёл тикет. Ответьте на сообщение тикета в админ-группе."
+        )
+        return
+    ticket, ticket_id = resolved
+    if not await _admin_can_access_ticket(conn, admin, ticket):
+        await message.reply("Нет доступа к этому тикету.")
+        return
+    if str(_field(ticket, "status")) == "closed":
+        await message.reply("Тикет уже закрыт.")
+        return
+    if target_token is None:
+        await state.set_state(TransferFlow.waiting_target)
+        await state.update_data(ticket_id=ticket_id)
+        await message.reply("Кому передать тикет? Ответьте @username.")
+        return
+    target = await _transfer_target_from_username(conn, target_token)
+    if target is None:
+        await message.reply("Админ с таким username не найден.")
+        return
+    error = _transfer_target_error(conn, target, admin)
+    if error is not None:
+        await message.reply(error)
+        return
+    if reason is None:
+        await state.set_state(TransferFlow.waiting_reason)
+        await state.update_data(
+            ticket_id=ticket_id,
+            target_admin_id=int(_field(target, "id")),
+        )
+        await message.reply("Причина передачи (можно не указывать):")
+        return
+    await state.clear()
+    text = await _execute_transfer(
+        conn,
+        cast(Bot, message.bot),
+        admin,
+        ticket_id,
+        target,
+        reason,
+        tg_chat_id=message.chat.id,
+        tg_message_id=message.message_id,
+    )
+    await message.reply(text)
+
+
+@admin_router.message(TransferFlow.waiting_target, F.chat.id == settings.admin_group_id)
+async def transfer_waiting_target(
+    message: Message, state: FSMContext
+) -> None:
+    if message.from_user is None:
+        return
+    text = (message.text or "").strip()
+    if text.startswith("/cancel"):
+        await state.clear()
+        await message.reply("Передача отменена.")
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(
+        conn, message.from_user.id, message.from_user.username
+    )
+    if admin is None:
+        return
+    target = await _transfer_target_from_username(conn, text)
+    if target is None:
+        await message.reply("Админ не найден. Отправьте @username.")
+        return
+    error = _transfer_target_error(conn, target, admin)
+    if error is not None:
+        await message.reply(error)
+        return
+    data = await state.get_data()
+    ticket_id = int(data.get("ticket_id") or 0)
+    ticket = await repo.get_ticket_details(conn, ticket_id)
+    if ticket is None or str(_field(ticket, "status")) == "closed":
+        await state.clear()
+        await message.reply("Тикет уже закрыт. Передача отменена.")
+        return
+    if not await _admin_can_access_ticket(conn, admin, ticket):
+        await state.clear()
+        await message.reply("Нет доступа к тикету.")
+        return
+    await state.update_data(target_admin_id=int(_field(target, "id")))
+    await state.set_state(TransferFlow.waiting_reason)
+    await message.reply("Причина передачи (можно не указывать):")
+
+
+@admin_router.message(TransferFlow.waiting_reason, F.chat.id == settings.admin_group_id)
+async def transfer_waiting_reason(
+    message: Message, state: FSMContext, bot: Bot
+) -> None:
+    if message.from_user is None:
+        return
+    text = (message.text or "").strip()
+    if text.startswith("/cancel"):
+        await state.clear()
+        await message.reply("Передача отменена.")
+        return
+    conn = get_conn()
+    admin = await _resolve_admin(
+        conn, message.from_user.id, message.from_user.username
+    )
+    if admin is None:
+        return
+    data = await state.get_data()
+    ticket_id = int(data.get("ticket_id") or 0)
+    target_id = int(data.get("target_admin_id") or 0)
+    target = await repo.get_admin_by_id(conn, target_id) if target_id else None
+    ticket = await repo.get_ticket_details(conn, ticket_id)
+    if target is None or ticket is None:
+        await state.clear()
+        await message.reply("Данные передачи устарели. Начните заново с /transfer.")
+        return
+    if str(_field(ticket, "status")) == "closed":
+        await state.clear()
+        await message.reply("Тикет уже закрыт. Передача отменена.")
+        return
+    if not await _admin_can_access_ticket(conn, admin, ticket):
+        await state.clear()
+        await message.reply("Нет доступа к тикету.")
+        return
+    error = _transfer_target_error(conn, target, admin)
+    if error is not None:
+        await message.reply(error)
+        return
+    await state.clear()
+    result = await _execute_transfer(
+        conn,
+        bot,
+        admin,
+        ticket_id,
+        target,
+        text or None,
+        tg_chat_id=message.chat.id,
+        tg_message_id=message.message_id,
+    )
+    await message.reply(result)
+
+
+@admin_router.message(Command("cancel"), F.chat.id == settings.admin_group_id)
+async def admin_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.reply("Действие отменено.")

@@ -284,7 +284,7 @@ class StatsFoundationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(week[570]["tickets_closed"], int)
         self.assertAlmostEqual(week[570]["avg_first_response"], 5.0, places=3)
 
-    async def test_who_am_i_chart_uses_messages_count(self) -> None:
+    async def test_who_am_i_uses_new_stats_screen(self) -> None:
         admin = await self._create_admin(600, "WhoAmI")
         ticket = await self._create_ticket(admin, created_msk="2026-12-21 10:00:00")
         await self._add_admin_message(admin, ticket, "2026-12-21 10:05:00")
@@ -297,20 +297,17 @@ class StatsFoundationTest(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
             reply=AsyncMock(),
         )
-        bot = SimpleNamespace(send_photo=AsyncMock())
-        with patch(
-            "admin_handlers._get_chart_png",
-            new=AsyncMock(return_value=b"PNG"),
-        ) as chart:
-            await admin_handlers.who_am_i_handler(message, bot)
+        bot = SimpleNamespace()
 
-        chart.assert_awaited_once()
-        call = chart.await_args
-        assert call is not None
-        self.assertEqual(call.args[3], "messages_count")
-        caption = bot.send_photo.await_args.kwargs["caption"]
-        self.assertIn("Всё время:", caption)
-        self.assertRegex(caption, r"Сообщений:\s+2")
+        await admin_handlers.who_am_i_handler(message, bot)
+
+        kwargs = message.answer.await_args.kwargs
+        text = kwargs["text"]
+        self.assertIn("📊 Статистика", text)
+        self.assertIn("Период: Неделя", text)
+        self.assertRegex(text, r"Сообщений:\s+2")
+        self.assertIn("Норма:", text)
+        self.assertNotIn("chart", kwargs)
 
     async def test_norm_summary_includes_active_admins_only(self) -> None:
         now = datetime(2026, 12, 26, 12, 0, tzinfo=MSK)

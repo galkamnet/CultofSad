@@ -24,6 +24,7 @@ os.environ.setdefault("OWNER_IDS", "111,222")
 
 import database  # noqa: E402
 import handlers as handlers_module  # noqa: E402
+import handlers._legacy as legacy_module  # noqa: E402
 import repositories as repo  # noqa: E402
 from handlers import (  # noqa: E402
     close_my_ticket,
@@ -36,12 +37,29 @@ from handlers import (  # noqa: E402
     status_check,
     user_first_ticket_message,
 )
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.base import StorageKey
+
+from config import settings
 from handlers._legacy import (  # noqa: E402
     WELCOME_IN_TICKET_TEXT,
     WELCOME_RETURNING_TEXT,
     _restore_welcome_menu,
     _user_status_phrase,
+    admin_done,
+    admin_sos,
+    admin_take,
+    admin_transfer_start,
+    close_ticket_callback,
+    cmd_close,
+    cmd_status_private,
+    my_ticket_callback,
+    transfer_waiting_target,
+    transfer_waiting_reason,
+    cmd_myticket,
 )
+from repositories import insert_group_mapping
 from keyboards import (  # noqa: E402
     MENU_CLOSE_TICKET_PREFIX,
     MENU_CONTINUE_TICKET_CALLBACK,
@@ -74,6 +92,10 @@ class TicketStatusButtonTest(unittest.IsolatedAsyncioTestCase):
 
         self._get_conn_patch = patch.object(handlers_module, "get_conn", lambda: self.conn)
         self._get_conn_patch.start()
+        self._legacy_get_conn_patch = patch.object(
+            legacy_module, "get_conn", lambda: self.conn
+        )
+        self._legacy_get_conn_patch.start()
 
         self.category = await repo.create_category(
             self.conn, name="Техподдержка", slug=CATEGORY_SLUG
@@ -81,10 +103,14 @@ class TicketStatusButtonTest(unittest.IsolatedAsyncioTestCase):
         self.admin = await repo.create_admin(
             self.conn, tg_user_id=ADMIN_TG, display_tag="StatusAdmin", role="admin"
         )
+        await repo.insert_admin_categories(
+            self.conn, int(self.admin["id"]), [int(self.category["id"])]
+        )
         self.user = await repo.ensure_user(self.conn, USER_TG)
 
     async def asyncTearDown(self) -> None:
         self._get_conn_patch.stop()
+        self._legacy_get_conn_patch.stop()
         await database.close_db()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -119,6 +145,7 @@ class TicketStatusButtonTest(unittest.IsolatedAsyncioTestCase):
     def _message(self, text: str) -> SimpleNamespace:
         return SimpleNamespace(
             from_user=SimpleNamespace(id=USER_TG),
+            chat=Chat(id=USER_TG, type="private"),
             text=text,
             answer=AsyncMock(),
         )
@@ -141,9 +168,13 @@ class TicketStatusButtonTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             dump[1],
-            [("🛑 Завершить диалог", f"{MENU_CLOSE_TICKET_PREFIX}:{ticket['id']}", None)],
+            [("📍 Мой тикет", "user:status", None)],
         )
-        self.assertEqual(len(dump), 2)
+        self.assertEqual(
+            dump[2],
+            [("✅ Закрыть обращение", f"{MENU_CLOSE_TICKET_PREFIX}:{ticket['id']}", None)],
+        )
+        self.assertEqual(len(dump), 3)
         self.assertNotIn(MENU_STATUS_CALLBACK, [btn[1] for row in dump for btn in row])
 
     async def test_cmd_start_hides_status_button_without_ticket(self) -> None:
@@ -259,6 +290,320 @@ class TicketStatusButtonTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Статус: ✅ Обращение завершено", text)
 
 
+    async def test_myticket_format_with_assigned_ticket(self) -> None:
+        await self._make_ticket("in_progress", assigned=True)
+        message = self._message("/myticket")
+
+        await cmd_myticket(message)
+
+        text = message.answer.await_args.args[0]
+        self.assertIn("📋 Статус вашего обращения #", text)
+        self.assertIn(f"Тема: {self.category['name']}", text)
+        self.assertIn("Этап: 🟡 В работе", text)
+        self.assertIn("Админ: StatusAdmin", text)
+        self.assertIn("Время ожидания:", text)
+
+    async def test_myticket_without_active_ticket(self) -> None:
+        await self._make_ticket("closed")
+        message = self._message("/myticket")
+
+        await cmd_myticket(message)
+
+        text = message.answer.await_args.args[0]
+        self.assertEqual(text, "У вас сейчас нет открытых обращений.")
+
+    async def test_close_command_closes_ticket_and_notifies_admins(self) -> None:
+        ticket = await self._make_ticket("open")
+        await insert_group_mapping(
+            self.conn,
+            ticket_id=int(ticket["id"]),
+            group_chat_id=settings.admin_group_id,
+            group_message_id=9991,
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        message = self._message("/close")
+        message.answer.return_value = SimpleNamespace(message_id=7777)
+
+        await cmd_close(message, bot)
+
+        closed = await repo.get_ticket_details(self.conn, int(ticket["id"]))
+        self.assertEqual(str(closed["status"]), "closed")
+        self.assertEqual(str(closed["closed_reason"]), "user_closed")
+        self.assertIn("Обращение закрыто. Спасибо!", message.answer.await_args.args[0])
+        admin_text = bot.send_message.await_args.kwargs.get("text", "")
+        self.assertIn("Пользователь закрыл тикет", admin_text)
+        self.assertIn(f"#{closed['public_ref']}", admin_text)
+
+    async def test_take_command_assigns_and_notifies_user(self) -> None:
+        ticket = await self._make_ticket("open")
+        await insert_group_mapping(
+            self.conn,
+            ticket_id=int(ticket["id"]),
+            group_chat_id=settings.admin_group_id,
+            group_message_id=9992,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+        message = SimpleNamespace(
+            message_id=6001,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="/take",
+            reply_to_message=SimpleNamespace(message_id=9992),
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+
+        await admin_take(message, bot)
+
+        updated = await repo.get_ticket_details(self.conn, int(ticket["id"]))
+        self.assertEqual(int(updated["assigned_admin_id"]), int(self.admin["id"]))
+        self.assertEqual(str(updated["status"]), "in_progress")
+        message.reply.assert_awaited_with("✅ Тикет взят в работу.")
+        user_text = bot.send_message.await_args.kwargs.get("text", "")
+        self.assertIn("Ваш тикет взял в работу", user_text)
+
+    async def test_transfer_command_reassigns_and_records_reason(self) -> None:
+        second = await repo.create_admin(
+            self.conn,
+            tg_user_id=7203,
+            display_tag="SecondAdmin",
+            role="admin",
+            telegram_username="second_admin",
+        )
+        self.assertIsNotNone(second)
+        ticket = await self._make_ticket("open")
+        await insert_group_mapping(
+            self.conn,
+            ticket_id=int(ticket["id"]),
+            group_chat_id=settings.admin_group_id,
+            group_message_id=9993,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+        message = SimpleNamespace(
+            message_id=6002,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="/transfer @second_admin тест причина",
+            reply_to_message=SimpleNamespace(message_id=9993),
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+        state = FSMContext(
+            MemoryStorage(),
+            StorageKey(bot_id=1, chat_id=settings.admin_group_id, user_id=ADMIN_TG),
+        )
+
+        await admin_transfer_start(message, state)
+
+        updated = await repo.get_ticket_details(self.conn, int(ticket["id"]))
+        self.assertEqual(int(updated["assigned_admin_id"]), int(second["id"]))
+        self.assertEqual(str(updated["status"]), "in_progress")
+        cursor = await self.conn.execute(
+            "SELECT text FROM messages WHERE ticket_id = ? ORDER BY id DESC LIMIT 1",
+            (int(ticket["id"]),),
+        )
+        history = await cursor.fetchone()
+        self.assertIsNotNone(history)
+        self.assertIn("Передача тикета", history[0])
+        self.assertIn("тест причина", history[0])
+        self.assertIn("Вам передан тикет", bot.send_message.await_args.kwargs.get("text", ""))
+
+
+    async def test_done_command_closes_and_notifies_user(self) -> None:
+        ticket = await self._make_ticket("open")
+        await insert_group_mapping(
+            self.conn,
+            ticket_id=int(ticket["id"]),
+            group_chat_id=settings.admin_group_id,
+            group_message_id=9994,
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        message = SimpleNamespace(
+            message_id=6003,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="/done",
+            reply_to_message=SimpleNamespace(message_id=9994),
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+
+        await admin_done(message, bot)
+
+        closed = await repo.get_ticket_details(self.conn, int(ticket["id"]))
+        self.assertEqual(str(closed["status"]), "closed")
+        self.assertEqual(str(closed["closed_reason"]), "admin_done")
+        user_text = bot.send_message.await_args.kwargs.get("text", "")
+        self.assertIn("Обращение завершено", user_text)
+        self.assertIn(f"#{closed['public_ref']}", user_text)
+        message.reply.assert_awaited()
+
+    async def test_sos_command_creates_summons(self) -> None:
+        ticket = await self._make_ticket("open")
+        await insert_group_mapping(
+            self.conn,
+            ticket_id=int(ticket["id"]),
+            group_chat_id=settings.admin_group_id,
+            group_message_id=9995,
+        )
+        bot = SimpleNamespace(
+            send_message=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        message = SimpleNamespace(
+            message_id=6004,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="/sos",
+            reply_to_message=SimpleNamespace(message_id=9995),
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+
+        await admin_sos(message, bot)
+
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) FROM summons WHERE ticket_id = ?",
+            (int(ticket["id"]),),
+        )
+        row = await cursor.fetchone()
+        self.assertGreaterEqual(int(row[0]), 1)
+        message.reply.assert_awaited()
+
+    async def test_transfer_without_args_asks_then_reassigns(self) -> None:
+        second = await repo.create_admin(
+            self.conn,
+            tg_user_id=7204,
+            display_tag="ThirdAdmin",
+            role="admin",
+            telegram_username="third_admin",
+        )
+        self.assertIsNotNone(second)
+        ticket = await self._make_ticket("open")
+        await insert_group_mapping(
+            self.conn,
+            ticket_id=int(ticket["id"]),
+            group_chat_id=settings.admin_group_id,
+            group_message_id=9996,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+        start = SimpleNamespace(
+            message_id=6005,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="/transfer",
+            reply_to_message=SimpleNamespace(message_id=9996),
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+        state = FSMContext(
+            MemoryStorage(),
+            StorageKey(bot_id=1, chat_id=settings.admin_group_id, user_id=ADMIN_TG),
+        )
+
+        await admin_transfer_start(start, state)
+        start.reply.assert_awaited_with("Кому передать тикет? Ответьте @username.")
+
+        target_message = SimpleNamespace(
+            message_id=6006,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="@third_admin",
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+        await transfer_waiting_target(target_message, state)
+        target_message.reply.assert_awaited_with(
+            "Причина передачи (можно не указывать):"
+        )
+
+        reason_message = SimpleNamespace(
+            message_id=6007,
+            chat=Chat(id=settings.admin_group_id, type="group"),
+            from_user=User(id=ADMIN_TG, is_bot=False, first_name="Admin"),
+            text="нужна смена рук",
+            answer=AsyncMock(),
+            reply=AsyncMock(),
+            bot=bot,
+        )
+        await transfer_waiting_reason(reason_message, state, bot)
+
+        updated = await repo.get_ticket_details(self.conn, int(ticket["id"]))
+        self.assertEqual(int(updated["assigned_admin_id"]), int(second["id"]))
+
+
+    async def test_close_menu_button_closes_user_ticket(self) -> None:
+        ticket = await self._make_ticket("open")
+        bot = SimpleNamespace(send_message=AsyncMock(), edit_message_text=AsyncMock())
+        callback = SimpleNamespace(
+            id="cb-close-menu-1",
+            from_user=User(id=USER_TG, is_bot=False, first_name="User"),
+            data=f"menu:close_ticket:{ticket['id']}",
+            message=SimpleNamespace(
+                chat=Chat(id=USER_TG, type="private"),
+                answer=AsyncMock(return_value=SimpleNamespace(message_id=7788)),
+            ),
+            answer=AsyncMock(),
+            bot=bot,
+        )
+
+        await close_ticket_callback(callback)
+
+        closed = await repo.get_ticket_details(self.conn, int(ticket["id"]))
+        self.assertEqual(str(closed["status"]), "closed")
+        self.assertEqual(str(closed["closed_reason"]), "user_closed")
+        callback.answer.assert_awaited()
+        user_text = callback.message.answer.await_args.args[0]
+        self.assertIn("Обращение закрыто. Спасибо!", user_text)
+        self.assertIn("Пользователь закрыл тикет", bot.send_message.await_args.kwargs["text"])
+
+
+    async def test_status_private_uses_new_format(self) -> None:
+        await self._make_ticket("in_progress", assigned=True)
+        message = self._message("/status")
+
+        await cmd_status_private(message)
+
+        text = message.answer.await_args.args[0]
+        self.assertIn("📋 Статус вашего обращения #", text)
+        self.assertIn("Этап: 🟡 В работе", text)
+        self.assertIn("Админ: StatusAdmin", text)
+
+
+    async def test_my_ticket_menu_button_shows_status(self) -> None:
+        ticket = await self._make_ticket("in_progress", assigned=True)
+        callback = SimpleNamespace(
+            id="cb-my-ticket-1",
+            from_user=User(id=USER_TG, is_bot=False, first_name="User"),
+            data="user:status",
+            message=SimpleNamespace(
+                chat=Chat(id=USER_TG, type="private"),
+                answer=AsyncMock(return_value=SimpleNamespace(message_id=7789)),
+            ),
+            answer=AsyncMock(),
+            bot=SimpleNamespace(),
+        )
+
+        await my_ticket_callback(callback)
+
+        text = callback.message.answer.await_args.args[0]
+        self.assertIn("📋 Статус вашего обращения #", text)
+        self.assertIn(f"#{ticket['public_ref']}", text)
+        self.assertIn("Этап: 🟡 В работе", text)
+
+
 class TicketStatusRestoreMenuTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="cult_status_restore_")
@@ -268,6 +613,10 @@ class TicketStatusRestoreMenuTest(unittest.IsolatedAsyncioTestCase):
         await database.seed_default_data(self.conn)
         self._get_conn_patch = patch.object(handlers_module, "get_conn", lambda: self.conn)
         self._get_conn_patch.start()
+        self._legacy_get_conn_patch = patch.object(
+            legacy_module, "get_conn", lambda: self.conn
+        )
+        self._legacy_get_conn_patch.start()
         self.category = await repo.create_category(
             self.conn, name="Техподдержка", slug=CATEGORY_SLUG
         )
@@ -275,6 +624,7 @@ class TicketStatusRestoreMenuTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         self._get_conn_patch.stop()
+        self._legacy_get_conn_patch.stop()
         await database.close_db()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -310,8 +660,14 @@ class TicketStatusRestoreMenuTest(unittest.IsolatedAsyncioTestCase):
             dump[0],
             [("💬 Продолжить диалог #" + ticket["public_ref"], "menu:continue_ticket", None)],
         )
-        self.assertEqual(dump[1], [("🛑 Завершить диалог", f"menu:close_ticket:{ticket['id']}", None)])
-        self.assertEqual(len(dump), 2)
+        self.assertEqual(dump[1], [("📍 Мой тикет", "user:status", None)])
+        self.assertEqual(
+            dump[2],
+            [("✅ Закрыть обращение", f"menu:close_ticket:{ticket['id']}", None)],
+        )
+        # «Кто на смене?» — пользовательская кнопка, без слэш-команд
+        self.assertEqual(dump[3], [("🟢 Кто на смене?", "adm:who_on_shift", None)])
+        self.assertEqual(len(dump), 4)
 
     async def test_restore_menu_without_ticket_hides_button(self) -> None:
         bot = SimpleNamespace(edit_message_text=AsyncMock(), send_message=AsyncMock())
@@ -324,7 +680,9 @@ class TicketStatusRestoreMenuTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dump[0], [("💬 Начать разговор", "menu:create_ticket", None)])
         self.assertEqual(dump[1], [("📝 Мои диалоги", "menu:my_dialogs", None)])
         self.assertEqual(dump[2], [("⚙️ Настройки", "menu:settings", None)])
-        self.assertEqual(len(dump), 3)
+        # «Кто на смене?» присутствует и в меню без обращения
+        self.assertEqual(dump[3], [("🟢 Кто на смене?", "adm:who_on_shift", None)])
+        self.assertEqual(len(dump), 4)
         self.assertNotIn(MENU_STATUS_CALLBACK, [btn[1] for row in dump for btn in row])
 
     async def test_restore_menu_skips_duplicate_when_not_modified(self) -> None:
@@ -427,6 +785,10 @@ class TicketCreationFlowTest(unittest.IsolatedAsyncioTestCase):
         await database.seed_default_data(self.conn)
         self._get_conn_patch = patch.object(handlers_module, "get_conn", lambda: self.conn)
         self._get_conn_patch.start()
+        self._legacy_get_conn_patch = patch.object(
+            legacy_module, "get_conn", lambda: self.conn
+        )
+        self._legacy_get_conn_patch.start()
         self.category = await repo.create_category(
             self.conn, name="Техподдержка", slug=CATEGORY_SLUG
         )
@@ -436,6 +798,7 @@ class TicketCreationFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         self._get_conn_patch.stop()
+        self._legacy_get_conn_patch.stop()
         await database.close_db()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -490,8 +853,14 @@ class TicketCreationFlowTest(unittest.IsolatedAsyncioTestCase):
             [("💬 Продолжить диалог #" + ticket_ref, "menu:continue_ticket", None)],
         )
         self.assertEqual(
-            dump[1], [("🛑 Завершить диалог", f"menu:close_ticket:{ticket_id}", None)])
-        self.assertEqual(len(dump), 2)
+            dump[1], [("📍 Мой тикет", "user:status", None)])
+        self.assertEqual(
+            dump[2],
+            [("✅ Закрыть обращение", f"menu:close_ticket:{ticket_id}", None)],
+        )
+        # в пользовательском меню есть «Кто на смене?» (без слэш-команд)
+        self.assertEqual(dump[3], [("🟢 Кто на смене?", "adm:who_on_shift", None)])
+        self.assertEqual(len(dump), 4)
 
 
 class TicketStatusPhrasesTest(unittest.TestCase):
@@ -534,6 +903,10 @@ class DynamicMenuCallbacksTest(unittest.IsolatedAsyncioTestCase):
             handlers_module, "get_conn", lambda: self.conn
         )
         self._get_conn_patch.start()
+        self._legacy_get_conn_patch = patch.object(
+            legacy_module, "get_conn", lambda: self.conn
+        )
+        self._legacy_get_conn_patch.start()
         self.category = await repo.create_category(
             self.conn, name="Техподдержка", slug="dynamic_menu"
         )
@@ -541,6 +914,7 @@ class DynamicMenuCallbacksTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         self._get_conn_patch.stop()
+        self._legacy_get_conn_patch.stop()
         await database.close_db()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 

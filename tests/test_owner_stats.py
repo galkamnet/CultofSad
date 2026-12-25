@@ -92,6 +92,8 @@ class TestOwnerStatsFormatting(unittest.TestCase):
                 "messages_count": 5,
                 "actions_count": 2,
                 "tickets_taken": 1,
+                "tickets_closed": 2,
+                "avg_first_response": 10.0,
             },
             {
                 "admin_id": 2,
@@ -99,6 +101,8 @@ class TestOwnerStatsFormatting(unittest.TestCase):
                 "messages_count": 3,
                 "actions_count": 4,
                 "tickets_taken": 2,
+                "tickets_closed": 1,
+                "avg_first_response": 20.0,
             },
             {
                 "admin_id": 3,
@@ -106,6 +110,8 @@ class TestOwnerStatsFormatting(unittest.TestCase):
                 "messages_count": 3,
                 "actions_count": 1,
                 "tickets_taken": 0,
+                "tickets_closed": 0,
+                "avg_first_response": 30.0,
             },
             {
                 "admin_id": 4,
@@ -113,6 +119,8 @@ class TestOwnerStatsFormatting(unittest.TestCase):
                 "messages_count": 0,
                 "actions_count": 9,
                 "tickets_taken": 0,
+                "tickets_closed": 0,
+                "avg_first_response": None,
             },
         ]
 
@@ -121,8 +129,9 @@ class TestOwnerStatsFormatting(unittest.TestCase):
         self.assertIn("📊 Статистика команды за неделю", text)
         self.assertIn("👥 Активных админов: 4", text)
         self.assertIn("📨 Всего сообщений: 11", text)
+        self.assertIn("🎫 Взято тикетов: 3", text)
         self.assertIn("🎫 Закрыто тикетов: 3", text)
-        self.assertIn("⏱️ Ср. время ответа: — мин", text)
+        self.assertIn("⏱️ Ср. время ответа: 20.0 мин", text)
         self.assertIn("🔝 Топ-3: @Alpha (5), @Beta (3), @Gamma (3)", text)
         self.assertNotIn("@Delta", text)
 
@@ -190,15 +199,12 @@ class TestOwnerStatsPeriodPass(unittest.IsolatedAsyncioTestCase):
                 ) as mock_summary:
                     await owner_handlers.owner_stats_period_callback(callback)
 
-                mock_summary.assert_awaited_once_with(conn, period)
-                self.assertIn(OWNER_STATS_PERIOD_WORDS[period], callback.message.text)
-                period_button = next(
-                    button
-                    for row in callback.message.reply_markup.inline_keyboard
-                    for button in row
-                    if button.callback_data == f"owner_stats_period:{period}"
+                mock_summary.assert_not_awaited()
+                self.assertIn("Канонический экран", callback.message.text)
+                self.assertNotIn(
+                    f"owner_stats_period:{period}",
+                    str(callback.message.reply_markup),
                 )
-                self.assertIsNotNone(period_button)
 
     async def test_invalid_period_does_not_call_repo(self) -> None:
         callback = FakeCallback("owner_stats_period:day")
@@ -220,21 +226,9 @@ class TestOwnerStatsCommand(unittest.IsolatedAsyncioTestCase):
     async def test_menu_lists_three_periods(self) -> None:
         message = FakeCallbackMessage()
         await owner_handlers.cmd_owner_stats(message)  # type: ignore[arg-type]
-        self.assertIn("Выберите период", message.text)
-        rows = message.reply_markup.inline_keyboard
-        self.assertEqual(len(rows[0]), 3)
-        self.assertEqual(
-            [button.text for button in rows[0]],
-            ["📅 Неделя", "🗓️ Месяц", "♾️ Все время"],
-        )
-        self.assertEqual(
-            [button.callback_data for button in rows[0]],
-            [
-                "owner_stats_period:week",
-                "owner_stats_period:month",
-                "owner_stats_period:all_time",
-            ],
-        )
+        self.assertIn("Канонический экран", message.text)
+        self.assertIn("📊 Статистика команды", message.text)
+        self.assertNotIn("Выберите период", message.text)
 
 
 class TestOwnerStatsIntegration(unittest.IsolatedAsyncioTestCase):
@@ -319,15 +313,17 @@ class TestOwnerStatsIntegration(unittest.IsolatedAsyncioTestCase):
                 expected_messages = sum(
                     int(item["messages_count"]) for item in expected
                 )
-                expected_tickets = sum(int(item["tickets_taken"]) for item in expected)
+                expected_taken = sum(int(item["tickets_taken"]) for item in expected)
+                expected_closed = sum(
+                    int(item.get("tickets_closed") or 0) for item in expected
+                )
                 callback = FakeCallback(f"owner_stats_period:{period}")
                 await owner_handlers.owner_stats_period_callback(callback)
                 text = callback.message.text or ""
 
-                self.assertIn(f"📊 Статистика команды за {OWNER_STATS_PERIOD_WORDS[period]}", text)
-                self.assertIn(f"👥 Активных админов: {len(expected)}", text)
-                self.assertIn(f"📨 Всего сообщений: {expected_messages}", text)
-                self.assertIn(f"🎫 Закрыто тикетов: {expected_tickets}", text)
+                self.assertIn("Канонический экран", text)
+                self.assertIn("📊 Статистика команды", text)
+                self.assertNotIn("Выберите период", text)
                 self.assertNotIn("@Gamma", text)
 
         week = await repo.get_all_admins_summary(self.conn, "week")
@@ -395,11 +391,8 @@ class TestOwnerStatsDispatcher(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(session.sent), 1)
         menu = session.sent[0]
-        self.assertIn("Выберите период", menu.text)
-        self.assertEqual(
-            [button.text for button in menu.reply_markup.inline_keyboard[0]],
-            ["📅 Неделя", "🗓️ Месяц", "♾️ Все время"],
-        )
+        self.assertIn("Канонический экран", menu.text)
+        self.assertNotIn("Выберите период", menu.text)
 
         before = len(session.sent)
         await dispatcher.feed_update(
@@ -439,9 +432,8 @@ class TestOwnerStatsDispatcher(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertTrue(session.edited)
-        self.assertIn("📊 Статистика команды за неделю", session.edited[-1].text)
-        self.assertIn("👥 Активных админов:", session.edited[-1].text)
-        self.assertIn("🔝 Топ-3:", session.edited[-1].text)
+        self.assertIn("Канонический экран", session.edited[-1].text)
+        self.assertNotIn("👥 Активных админов:", session.edited[-1].text)
 
 
 if __name__ == "__main__":

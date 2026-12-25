@@ -23,7 +23,7 @@ from aiogram.types import CallbackQuery, Chat, Message, User  # noqa: E402
 
 import database  # noqa: E402
 import repositories as repo  # noqa: E402
-from keyboards import ticket_card_keyboard  # noqa: E402
+from keyboards import status_check_keyboard, ticket_card_keyboard  # noqa: E402
 from middleware import IsAdminCommandAllowed  # noqa: E402
 from resources_handlers import (  # noqa: E402
     MAX_RESOURCE_LENGTH,
@@ -213,11 +213,20 @@ class ResourcesTest(unittest.IsolatedAsyncioTestCase):
 
     # --- клавиатуры ---
 
-    async def test_ticket_card_has_library_button(self) -> None:
+    async def test_ticket_card_has_three_minimal_buttons(self) -> None:
         buttons = self._buttons(ticket_card_keyboard(42))
-        self.assertIn(("📚 Библиотека", "ticket:lib:42"), buttons)
+        self.assertIn(("🟢 В работу", "ticket:take:42"), buttons)
+        self.assertIn(("🔴 Завершить", "ticket:close:42"), buttons)
+        self.assertIn(("📞 Созвать", "summons:create:42"), buttons)
+        self.assertNotIn(("📚 Библиотека", "ticket:lib:42"), buttons)
         taken_buttons = self._buttons(ticket_card_keyboard(43, taken=True))
-        self.assertIn(("📚 Библиотека", "ticket:lib:43"), taken_buttons)
+        self.assertNotIn(("🟢 В работу", "ticket:take:43"), taken_buttons)
+        self.assertIn(("🔴 Завершить", "ticket:close:43"), taken_buttons)
+        self.assertIn(("📞 Созвать", "summons:create:43"), taken_buttons)
+
+    def test_status_check_keyboard(self) -> None:
+        buttons = self._buttons(status_check_keyboard())
+        self.assertEqual(buttons, [("📍 Проверить статус", "check_status")])
 
     async def test_resource_keyboards_have_copy_and_delete(self) -> None:
         resource = await self._add_resource("Текст ресурса")

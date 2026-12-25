@@ -39,6 +39,13 @@ class AdminPanelStates(StatesGroup):
     waiting_reply_text = State()
 
 
+class TransferFlow(StatesGroup):
+    """Пошаговый /transfer: сначала кому, затем причина."""
+
+    waiting_target = State()
+    waiting_reason = State()
+
+
 class AwardFlow(StatesGroup):
     """Ввод причины награды после /award @user без текста."""
 
@@ -111,6 +118,28 @@ class AnnouncementFlow(StatesGroup):
     """Ввод текста объявления /announce."""
 
     waiting_announce_text = State()
+
+
+class ShiftFlow(StatesGroup):
+    """Управление дежурством: тег, длительность и причина окончания."""
+
+    waiting_tag = State()
+    choosing_duration = State()
+    choosing_end_reason = State()
+
+
+class AddAdminFlow(StatesGroup):
+    """Добавление нового администратора."""
+
+    waiting_username = State()
+    choosing_role = State()
+    confirming = State()
+
+
+class DeleteAdminFlow(StatesGroup):
+    """Удаление администратора с подтверждением."""
+
+    confirming = State()
 
 
 class DashboardStates(StatesGroup):

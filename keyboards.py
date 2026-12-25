@@ -9,21 +9,58 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from utils import _field
-from priority import priority_callback_data
 
 MENU_CREATE_TICKET_CALLBACK = "menu:create_ticket"
 MENU_BECOME_ADMIN_CALLBACK = "menu:become_admin"
 MENU_STATUS_CALLBACK = "check_status"
 MENU_EXHALE_CALLBACK = "menu:exhale"
 MENU_MY_DIALOGS_CALLBACK = "menu:my_dialogs"
+MENU_MY_TICKET_CALLBACK = "user:status"
 MENU_SETTINGS_CALLBACK = "menu:settings"
 MENU_CONTINUE_TICKET_CALLBACK = "menu:continue_ticket"
 MENU_CLOSE_TICKET_PREFIX = "menu:close_ticket"
 MENU_BACK_CALLBACK = "menu:back"
+# Кнопка «Кто на смене?» — пользовательская, данные из admin_duty_states.
+MENU_WHO_ON_SHIFT_CALLBACK = "adm:who_on_shift"
 # Кнопки админа ведут на существующие callback'и панели (без дублирования логики).
 MENU_ADMIN_PANEL_CALLBACK = "dash:menu"
 MENU_REST_CALLBACK = "rest:add"
 MENU_OWNER_STATS_CALLBACK = "menu:owner_stats"
+# Личный пульт админа и вход в админ-панель владельца — разные callback'и.
+MENU_ADMIN_SHIFT_CALLBACK = "adm:my_shift"
+MENU_OWNER_ADMIN_PANEL_CALLBACK = "adm:panel"
+
+
+def get_admin_personal_menu() -> InlineKeyboardMarkup:
+    """Личный пульт администратора/стажера: только «Моя смена».
+
+    Ни тикетов, ни отдыха, ни статистики — только смена. Доступ к
+    управлением тикетами/составом — через отдельную панель/команду, не смешиваем.
+    """
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(
+            text="⏱️ Моя смена",
+            callback_data=MENU_ADMIN_SHIFT_CALLBACK,
+        )
+    )
+    return builder.as_markup()
+
+
+def get_owner_administration_panel() -> InlineKeyboardMarkup:
+    """Владельческое меню: только вход в раздел «Администрация».
+
+    У владельца нет личного пульта «Моя смена» здесь: смены он управляет
+    внутри раздела «Администрация» (Дежурства), а не через личный пульт админа.
+    """
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(
+            text="⚙️ Администрация",
+            callback_data=MENU_OWNER_ADMIN_PANEL_CALLBACK,
+        )
+    )
+    return builder.as_markup()
 
 
 def dynamic_welcome_keyboard(
@@ -37,12 +74,14 @@ def dynamic_welcome_keyboard(
     Сценарии:
     - ``new`` — новый пользователь: начать разговор + просто выдохнуть.
     - ``returning`` — постоянный, без активного тикета: начать + мои диалоги + настройки.
-    - ``in_ticket`` — есть активный тикет: продолжить + завершить.
-    - ``admin`` / ``owner`` — админ/владелец: панель, отдых, (статистика владельцу).
+    - ``in_ticket`` — есть активный тикет: продолжить + мой тикет + закрыть.
+    - ``admin`` — личный пульт администратора/стажера: ТОЛЬКО «⏱️ Моя смена».
+    - ``owner`` — владельческое меню: ТОЛЬКО «⚙️ Администрация» (без «Моя смена»).
 
     Сценарий задаёт полный набор: без URL-кнопок, без «на всякий случай» и
     без лишних строк. Клавиатура собирается целиком, ничего не добавляется
-    поверх.
+    поверх. Пользовательские сценарии (``new``/``returning``/``in_ticket``)
+    содержат «🟢 Кто на смене?» — данные из admin_duty_states.
     """
     builder = InlineKeyboardBuilder()
     if scenario == "new":
@@ -56,6 +95,12 @@ def dynamic_welcome_keyboard(
             InlineKeyboardButton(
                 text="🤫 Просто выдохнуть",
                 callback_data=MENU_EXHALE_CALLBACK,
+            )
+        )
+        builder.row(
+            InlineKeyboardButton(
+                text="🟢 Кто на смене?",
+                callback_data=MENU_WHO_ON_SHIFT_CALLBACK,
             )
         )
     elif scenario == "returning":
@@ -77,9 +122,16 @@ def dynamic_welcome_keyboard(
                 callback_data=MENU_SETTINGS_CALLBACK,
             )
         )
+        builder.row(
+            InlineKeyboardButton(
+                text="🟢 Кто на смене?",
+                callback_data=MENU_WHO_ON_SHIFT_CALLBACK,
+            )
+        )
     elif scenario == "in_ticket":
         ref = str(ticket_ref or "").strip()
         label = f"💬 Продолжить диалог #{ref}" if ref else "💬 Продолжить диалог"
+        assert ticket_id is not None, "in_ticket keyboard requires ticket_id"
         builder.row(
             InlineKeyboardButton(
                 text=label,
@@ -88,29 +140,28 @@ def dynamic_welcome_keyboard(
         )
         builder.row(
             InlineKeyboardButton(
-                text="🛑 Завершить диалог",
-                callback_data=f"{MENU_CLOSE_TICKET_PREFIX}:{int(ticket_id)}",
+                text="📍 Мой тикет",
+                callback_data=MENU_MY_TICKET_CALLBACK,
             )
-        )
-    elif scenario == "admin":
-        builder.row(
-            InlineKeyboardButton(text="📋 Тикеты", callback_data=MENU_ADMIN_PANEL_CALLBACK)
-        )
-        builder.row(
-            InlineKeyboardButton(text="⏸️ Отдых", callback_data=MENU_REST_CALLBACK)
-        )
-    elif scenario == "owner":
-        builder.row(
-            InlineKeyboardButton(text="📋 Тикеты", callback_data=MENU_ADMIN_PANEL_CALLBACK)
-        )
-        builder.row(
-            InlineKeyboardButton(text="⏸️ Отдых", callback_data=MENU_REST_CALLBACK)
         )
         builder.row(
             InlineKeyboardButton(
-                text="📊 Статистика", callback_data=MENU_OWNER_STATS_CALLBACK
+                text="✅ Закрыть обращение",
+                callback_data=f"{MENU_CLOSE_TICKET_PREFIX}:{int(ticket_id)}",
             )
         )
+        builder.row(
+            InlineKeyboardButton(
+                text="🟢 Кто на смене?",
+                callback_data=MENU_WHO_ON_SHIFT_CALLBACK,
+            )
+        )
+    elif scenario == "admin":
+        # Личный пульт: только смена. Ни тикетов, ни отдыха, ни статистики.
+        return get_admin_personal_menu()
+    elif scenario == "owner":
+        # Владелец: только вход в админ-панель. «Моя смена» здесь намеренно нет.
+        return get_owner_administration_panel()
     return builder.as_markup()
 
 
@@ -134,62 +185,49 @@ def categories_keyboard(categories: Sequence[Any]) -> InlineKeyboardMarkup:
 
 
 def ticket_card_keyboard(ticket_id: int, *, taken: bool = False) -> InlineKeyboardMarkup:
-    """Кнопки карточки тикета в админ-группе, включая выбор приоритета."""
+    """Три основные кнопки карточки тикета.
+
+    Свободный тикет: «В работу» + «Завершить» в одном ряду, «Созвать» ниже.
+    Уже назначенный: «В работу» убирается — клавиатура в группе общая, и
+    кнопка «Мой» врала бы остальным администраторам.
+    """
     builder = InlineKeyboardBuilder()
-    builder.row(
-        InlineKeyboardButton(
-            text="🟢 Обычный",
-            callback_data=priority_callback_data(ticket_id, 0),
-        ),
-        InlineKeyboardButton(
-            text="🟡 Повышенный",
-            callback_data=priority_callback_data(ticket_id, 1),
-        ),
-        InlineKeyboardButton(
-            text="🔴 Критический",
-            callback_data=priority_callback_data(ticket_id, 2),
-        ),
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="📚 Библиотека",
-            callback_data=f"ticket:lib:{ticket_id}",
-        )
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="ℹ️ История",
-            callback_data=f"ticket:history:{ticket_id}",
-        )
-    )
     if taken:
         builder.row(
             InlineKeyboardButton(
-                text="Закрыть тикет",
+                text="🔴 Завершить",
                 callback_data=f"ticket:close:{ticket_id}",
-            ),
-            InlineKeyboardButton(
-                text="🚨 Созвать дежурных",
-                callback_data=f"summons:create:{ticket_id}",
-            ),
+            )
         )
     else:
         builder.row(
             InlineKeyboardButton(
-                text="Взять в работу",
+                text="🟢 В работу",
                 callback_data=f"ticket:take:{ticket_id}",
             ),
             InlineKeyboardButton(
-                text="Закрыть тикет",
+                text="🔴 Завершить",
                 callback_data=f"ticket:close:{ticket_id}",
             ),
         )
-        builder.row(
-            InlineKeyboardButton(
-                text="🚨 Созвать дежурных",
-                callback_data=f"summons:create:{ticket_id}",
-            )
+    builder.row(
+        InlineKeyboardButton(
+            text="📞 Созвать",
+            callback_data=f"summons:create:{ticket_id}",
         )
+    )
+    return builder.as_markup()
+
+
+def status_check_keyboard() -> InlineKeyboardMarkup:
+    """Кнопка «Проверить статус» для пользовательского чата."""
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(
+            text="📍 Проверить статус",
+            callback_data=MENU_STATUS_CALLBACK,
+        )
+    )
     return builder.as_markup()
 
 

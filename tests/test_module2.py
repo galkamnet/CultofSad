@@ -124,26 +124,17 @@ class TestPureHelpers(unittest.TestCase):
 
         ticket_kb = ticket_card_keyboard(42)
         ticket_callbacks = [btn.callback_data for row in ticket_kb.inline_keyboard for btn in row]
-        self.assertIn("ticket:take:42", ticket_callbacks)
-        self.assertIn("ticket:close:42", ticket_callbacks)
-        self.assertIn("summons:create:42", ticket_callbacks)
-        self.assertIn("ticket:priority:42:0", ticket_callbacks)
-        self.assertIn("ticket:priority:42:1", ticket_callbacks)
-        self.assertIn("ticket:priority:42:2", ticket_callbacks)
+        self.assertEqual(
+            ticket_callbacks,
+            ["ticket:take:42", "ticket:close:42", "summons:create:42"],
+        )
 
         taken_kb = ticket_card_keyboard(42, taken=True)
         taken_callbacks = [btn.callback_data for row in taken_kb.inline_keyboard for btn in row]
         self.assertEqual(
-            taken_callbacks[:3],
-            [
-                "ticket:priority:42:0",
-                "ticket:priority:42:1",
-                "ticket:priority:42:2",
-            ],
+            taken_callbacks,
+            ["ticket:close:42", "summons:create:42"],
         )
-        self.assertNotIn("ticket:take:42", taken_callbacks)
-        self.assertIn("ticket:close:42", taken_callbacks)
-        self.assertIn("summons:create:42", taken_callbacks)
 
     def test_display_tag_rules(self) -> None:
         valid = ["Призрак", "Владелец", "Техподдержка", "Support_01", "admin-2", "A", "a" * 30, "Ёлка", "Tag-1.2_3"]
@@ -213,21 +204,28 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
                 "user_tg_id": 999999,
                 "user_first_name": "Анна",
                 "user_last_name": "Иванова",
-            }
+            },
+            preview="Не проходит оплата, ошибка 502 при checkout",
         )
         self.assertNotIn("999999", card)
         self.assertNotIn("t_abc12345", card)
         self.assertNotIn("Пользователь:", card)
-        self.assertIn("👤 <b>Анна Иванова</b> | Поддержка", card)
+        self.assertIn("👤 <b>Анна</b>", card)
+        self.assertNotIn("Анна Иванова", card)
+        self.assertIn(
+            "📝 <b>Суть:</b> Не проходит оплата, ошибка 502 при checkout", card
+        )
+        self.assertIn("⚖️ <b>Статус:</b> 🟢 Новый", card)
         waiting_card = _ticket_card_text(
             {
                 "public_ref": "t_abc12345",
                 "category_name": "Поддержка",
                 "status": "waiting_user",
                 "user_first_name": "Анна",
-            }
+            },
+            preview="Нужна помощь с оплатой",
         )
-        self.assertIn("Статус: 🟡 Ждёт ответа пользователя", waiting_card)
+        self.assertIn("🟡 В ожидании", waiting_card)
         assigned_card = _ticket_card_text(
             {
                 "public_ref": "t_abc12345",
@@ -235,34 +233,39 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
                 "status": "in_progress",
                 "assigned_admin_tag": "#Soul",
                 "user_first_name": "Игорь",
-            }
+            },
+            preview="Проверяю подключение",
         )
-        self.assertIn("Взял в работу: #Soul", assigned_card)
-        self.assertIn("Статус: 🔵 В работе", assigned_card)
+        self.assertNotIn("Взял в работу", assigned_card)
+        self.assertIn("👤 <b>Игорь</b>", assigned_card)
+        self.assertIn("🔵 В работе", assigned_card)
         self.assertNotIn("##Soul", assigned_card)
         self.assertNotIn("t_abc12345", assigned_card)
 
-    def test_initial_card_uses_full_display_name(self) -> None:
-        from handlers._legacy import _display_full_name
+    def test_initial_card_uses_first_name_only(self) -> None:
+        from handlers._legacy import _card_display_name
 
         card = _ticket_card_text(
             {"public_ref": "t_initial", "category_name": "Поддержка"},
-            user_name=_display_full_name(
+            user_name=_card_display_name(
                 SimpleNamespace(first_name="Анна", last_name="Иванова")
             ),
         )
-        self.assertIn("👤 <b>Анна Иванова</b> | Поддержка", card)
+        self.assertIn("👤 <b>Анна</b>", card)
+        self.assertNotIn("Анна Иванова", card)
         self.assertNotIn("t_initial", card)
 
-    def test_ticket_card_uses_username_and_truncates_long_names(self) -> None:
+    def test_ticket_card_ignores_username_and_keeps_full_first_name(self) -> None:
         by_username = _ticket_card_text(
             {
                 "public_ref": "t_user",
                 "category_name": "Общение",
                 "user_username": "someone",
+                "user_first_name": "Мария",
             }
         )
-        self.assertIn("👤 <b>someone</b> | Общение", by_username)
+        self.assertIn("👤 <b>Мария</b>", by_username)
+        self.assertNotIn("someone", by_username)
         self.assertNotIn("t_user", by_username)
 
         long_name = _ticket_card_text(
@@ -272,8 +275,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
                 "user_first_name": "А" * 40,
             }
         )
-        self.assertIn("А" * 17 + "...", long_name)
-        self.assertNotIn("А" * 40, long_name)
+        self.assertIn("А" * 40, long_name)
 
         escaped = _ticket_card_text(
             {
@@ -285,44 +287,84 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;script&gt;", escaped)
         self.assertNotIn("<script>", escaped)
 
-    def test_ticket_card_priority_markup(self) -> None:
+    def test_ticket_card_preview_is_truncated_to_60_chars(self) -> None:
+        card = _ticket_card_text(
+            {
+                "public_ref": "t_preview",
+                "status": "open",
+                "user_first_name": "Мария",
+            },
+            preview="Привет " + "это очень длинное сообщение " * 10,
+        )
+        summary = card.split("📝 <b>Суть:</b> ", 1)[1].split("\n", 1)[0]
+        self.assertLessEqual(len(summary), 60)
+        self.assertTrue(summary.endswith("…"))
+
+    def test_ticket_card_shows_relative_age(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from ticket_format import _relative_age
+
+        self.assertEqual(
+            _relative_age(
+                "2026-01-01 10:00:00",
+                now=datetime(2026, 1, 1, 10, 12, tzinfo=timezone.utc),
+            ),
+            "12 мин назад",
+        )
+        created = (
+            datetime.now(timezone.utc) - timedelta(minutes=12)
+        ).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+        card = _ticket_card_text(
+            {
+                "public_ref": "t_age",
+                "status": "open",
+                "user_first_name": "Мария",
+                "created_at": created,
+            },
+            preview="Тест",
+        )
+        self.assertIn("• 12 мин назад", card)
+
+    def test_ticket_card_omits_priority_and_shows_first_name(self) -> None:
         critical = _ticket_card_text(
             {
                 "public_ref": "t_crit",
                 "priority": 2,
                 "status": "open",
-                "category_name": "Поддержка",
                 "user_first_name": "Анна",
-            }
+            },
+            preview="Не открывается сайт",
         )
         self.assertNotIn("t_crit", critical)
-        self.assertIn("👤 <b>Анна</b> | Поддержка", critical)
-        self.assertIn("Приоритет: 🔴 Критический", critical)
+        self.assertIn("👤 <b>Анна</b>", critical)
+        self.assertNotIn("Приоритет", critical)
+        self.assertIn("📝 <b>Суть:</b> Не открывается сайт", critical)
 
         elevated = _ticket_card_text(
             {
                 "public_ref": "t_high",
                 "priority": 1,
                 "status": "open",
-                "category_name": "Общение",
                 "user_first_name": "Игорь",
-            }
+            },
+            preview="Неправильный баланс",
         )
         self.assertNotIn("t_high", elevated)
-        self.assertIn("👤 <b>Игорь</b> | Общение", elevated)
-        self.assertIn("Приоритет: 🟡 Повышенный", elevated)
+        self.assertIn("👤 <b>Игорь</b>", elevated)
+        self.assertNotIn("Приоритет", elevated)
 
         normal = _ticket_card_text(
             {
                 "public_ref": "t_norm",
                 "priority": 0,
                 "status": "open",
-                "category_name": "Универсал",
                 "user_first_name": "Мария",
-            }
+            },
+            preview="Вопрос по оплате",
         )
         self.assertNotIn("t_norm", normal)
-        self.assertIn("👤 <b>Мария</b> | Универсал", normal)
+        self.assertIn("👤 <b>Мария</b>", normal)
         self.assertNotIn("Приоритет:", normal)
 
     def test_escalation_message_and_mention_escaping(self) -> None:
@@ -366,7 +408,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         }
         self.assertTrue(await notify_assigned_admin(bot, admin, ticket, reason="manual"))
         text = bot.messages[0][1]
-        self.assertIn("🆕 👤 Анна Иванова | Поддержка", text)
+        self.assertIn("🆕 👤 Анна | Поддержка", text)
         self.assertNotIn("t_secret", text)
         self.assertNotIn("<b>", text)
 
@@ -468,8 +510,9 @@ class TestSQLiteIntegration(unittest.IsolatedAsyncioTestCase):
         details = await repo.get_ticket_details(self.conn, ticket["id"])
         self.assertEqual(details["user_first_name"], "Анна")
         self.assertEqual(details["user_last_name"], "Иванова")
-        card = _ticket_card_text(details, category_name=details["category_name"])
-        self.assertIn("👤 <b>Анна Иванова</b> | Поддержка", card)
+        card = _ticket_card_text(details)
+        self.assertIn("👤 <b>Анна</b>", card)
+        self.assertNotIn("Анна Иванова", card)
         self.assertNotIn(ticket["public_ref"], card)
 
     async def test_seed_default_data_is_idempotent(self) -> None:

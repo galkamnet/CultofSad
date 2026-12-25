@@ -1,39 +1,40 @@
-"""Форматирование тикетов для админской группы.
+"""Форматирование карточек тикетов для админской группы.
 
-Заголовок карточки строится из человеческих данных: имя пользователя и
-категория. Технический public_ref (t_xxxxxxxx) в текст карточки не попадает —
-он нужен только в callback_data, deep links и логах.
+Карточка минимальна и анонимна: только имя (first_name), суть обращения,
+статус и возраст тикета. Username и ID тикета в текст не попадают —
+public_ref нужен только в callback_data, deep links и логах.
 """
 
 from __future__ import annotations
 
+import html
 import html as html_lib
-from typing import Any, Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any, Mapping
 
-from priority import priority_label, priority_emoji
-from models import format_display_tag
 from utils import _field
 
-STATUS_MARKERS = {
+CARD_PREVIEW_LIMIT = 60
+CARD_NAME_LIMIT = 64  # Telegram: first_name не длиннее 64 символов
+
+CARD_STATUS_MARKERS = {
     "open": "🟢",
     "in_progress": "🔵",
     "waiting_user": "🟡",
     "closed": "⚪",
 }
 
-STATUS_LABELS = {
-    "open": "Открыт",
+CARD_STATUS_LABELS = {
+    "open": "Новый",
     "in_progress": "В работе",
-    "waiting_user": "Ждёт ответа пользователя",
+    "waiting_user": "В ожидании",
     "closed": "Закрыт",
 }
-
-NAME_LIMIT = 20
 
 
 def _clean_name(
     value: Any,
-    limit: int = NAME_LIMIT,
+    limit: int = CARD_NAME_LIMIT,
     *,
     escape_html: bool = True,
 ) -> str:
@@ -50,29 +51,79 @@ def ticket_user_name(
     user_name: str | None = None,
     escape_html: bool = True,
 ) -> str:
-    """Возвращает человеческий ярлык тикета: имя, либо username, либо фолбэк.
+    """Возвращает только имя пользователя: first_name, иначе "Аноним".
 
-    Приоритет: явный user_name -> first_name + last_name -> username ->
-    «Пользователь». Имя обрезается до 20 символов с многоточием.
+    Username и last_name намеренно не используются: карточка не должна
+    раскрывать никаких данных, кроме имени, которое сам пользователь
+    указал в Telegram.
     """
     if user_name and str(user_name).strip():
         return _clean_name(user_name, escape_html=escape_html)
 
     first = _field(ticket, "user_first_name")
-    last = _field(ticket, "user_last_name")
-    full_name = " ".join(
-        part.strip() for part in (first, last) if part and str(part).strip()
-    )
-    if full_name:
-        return _clean_name(full_name, escape_html=escape_html)
+    if first and str(first).strip():
+        return _clean_name(first, escape_html=escape_html)
 
-    username = _field(ticket, "user_username")
-    if username:
-        handle = str(username).lstrip("@").strip()
-        if handle:
-            return _clean_name(handle, escape_html=escape_html)
+    return "Аноним"
 
-    return "Пользователь"
+
+def ticket_card_header(
+    ticket: Mapping[str, Any] | Any,
+    *,
+    user_name: str | None = None,
+    html: bool = True,
+) -> str:
+    """Заголовок карточки: 🆕 Новое обращение | Поддержка (ID не выводляется)."""
+    name = ticket_user_name(ticket, user_name=user_name, escape_html=bool(html))
+    if html:
+        return "🆕 Новое обращение | Поддержка"
+    return "🆕 Новое обращение | Поддержка"
+
+
+def _parse_db_datetime(value: Any) -> datetime | None:
+    """Парсит DATETIME из SQLite (строка без tz — это UTC) в aware UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace(" ", "T"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _relative_age(value: Any, *, now: datetime | None = None) -> str:
+    """Человеческий возраст записи: "12 мин назад", "3 дн назад", "24.12"."""
+    parsed = _parse_db_datetime(value)
+    if parsed is None:
+        return ""
+    current = now or datetime.now(timezone.utc)
+    delta = int((current - parsed).total_seconds())
+    if delta < 60:
+        return "только что"
+    if delta < 3600:
+        return f"{delta // 60} мин назад"
+    if delta < 86400:
+        return f"{delta // 3600} ч назад"
+    days = delta // 86400
+    if days < 7:
+        return f"{days} дн назад"
+    return parsed.strftime("%d.%m")
+
+
+def _clip_preview(value: Any, limit: int = CARD_PREVIEW_LIMIT) -> str:
+    """Первые limit символов текста сжатием пробелов и HTML-экранированием."""
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return html_lib.escape(text, quote=False)
 
 
 def ticket_headline(
@@ -82,10 +133,10 @@ def ticket_headline(
     category_name: str | None = None,
     html: bool = True,
 ) -> str:
-    """Заголовок карточки/уведомления: 👤 Имя | Категория.
+    """Заголовок уведомления: 👤 Имя | Категория.
 
-    При html=True добавляется <b> вокруг имени и экранируется категория;
-    для plain-text сообщений передайте html=False.
+    Используется в уведомлениях/эскалациях, не в карточке: там категория
+    полезна, но username и ID по-прежнему не выводятся.
     """
     name = ticket_user_name(ticket, user_name=user_name, escape_html=bool(html))
     category = (
@@ -103,46 +154,34 @@ def ticket_headline(
 def ticket_card_text(
     ticket: Mapping[str, Any] | Any,
     *,
-    category_name: str | None = None,
-    access_tags: Sequence[str] | None = None,
     user_name: str | None = None,
+    preview: str | None = None,
 ) -> str:
-    """Полный текст карточки тикета в админ-группе (HTML).
+    """Компактная карточка тикета для админ-группы (HTML).
 
-    public_ref намеренно не выводится: он остаётся в callback_data кнопок и
-    в БД/логах, но не бросается в глаза админу.
+    🆕 Новое обращение | Поддержка
+    👤 Имя: {name}
+    📝 Суть: первые 60 символов первого сообщения пользователя
+    ⚖️ Статус: маркер • возраст
+
+    public_ref, username, приоритет, ответственный и служебные подсказки
+    в текст не попадают — это шум для глаза и лишние персональные данные.
     """
-    try:
-        priority = int(_field(ticket, "priority", 0) or 0)
-    except (TypeError, ValueError):
-        priority = 0
+    name = ticket_user_name(ticket, user_name=user_name, escape_html=False)
+    lines = [
+        "🆕 Новое обращение | Поддержка",
+        f"👤 <b>Имя:</b> {name}",
+    ]
 
-    lines = [ticket_headline(ticket, user_name=user_name, category_name=category_name)]
+    summary = _clip_preview(preview)
+    if summary:
+        lines.append(f"📝 <b>Суть:</b> {summary}")
 
-    status_value = str(_field(ticket, "status", "open") or "open")
-    marker = STATUS_MARKERS.get(status_value, "⚪")
-    label = STATUS_LABELS.get(status_value, status_value)
-    lines.append(f"Статус: {marker} {label}")
-
-    if priority != 0:
-        lines.append(f"Приоритет: {priority_emoji(priority)} {priority_label(priority)}")
-
-    if access_tags is not None:
-        tags = [
-            html_lib.escape(format_display_tag(tag), quote=False)
-            for tag in access_tags
-            if str(tag).strip()
-        ]
-        lines.append(f"Доступ: {', '.join(tags) if tags else '—'}")
-
-    assigned_tag = _field(ticket, "assigned_admin_tag") or _field(ticket, "assigned_tag")
-    if assigned_tag:
-        lines.append(
-            "Взял в работу: "
-            f"{html_lib.escape(format_display_tag(assigned_tag), quote=False)}"
-        )
-
-    if status_value != "closed":
-        lines.append("Ответьте Reply на это сообщение или на сообщение пользователя ниже.")
+    status_value = str(_field(ticket, "status") or "open")
+    marker = CARD_STATUS_MARKERS.get(status_value, "⚪")
+    label = CARD_STATUS_LABELS.get(status_value, status_value)
+    age = _relative_age(_field(ticket, "created_at"))
+    timing = f" • {age}" if age else ""
+    lines.append(f"⚖️ <b>Статус:</b> {marker} {label}{timing}")
 
     return "\n".join(lines)

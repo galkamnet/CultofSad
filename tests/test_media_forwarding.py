@@ -24,6 +24,7 @@ from aiogram.fsm.storage.memory import MemoryStorage  # noqa: E402
 from aiogram.fsm.storage.base import StorageKey  # noqa: E402
 from aiogram.types import Chat, User  # noqa: E402
 
+
 import database  # noqa: E402
 import repositories as repo  # noqa: E402
 from config import settings  # noqa: E402
@@ -322,7 +323,7 @@ class MediaForwardingTest(unittest.IsolatedAsyncioTestCase):
         rows = await cursor.fetchall()
         self.assertEqual([row[0] for row in rows], ["animation", "video_note"])
 
-    async def test_first_ticket_text_still_works(self) -> None:
+    async def test_first_ticket_confirmation_has_no_inline_button(self) -> None:
         state = FSMContext(
             MemoryStorage(),
             StorageKey(bot_id=self.bot.id, chat_id=USER_TG, user_id=USER_TG),
@@ -331,10 +332,10 @@ class MediaForwardingTest(unittest.IsolatedAsyncioTestCase):
             {"category_id": int(self.category["id"]), "category_name": "Support"}
         )
 
-        answers: list[str] = []
+        answers: list[tuple[str, dict]] = []
 
         async def answer(text: str, **kwargs) -> SimpleNamespace:
-            answers.append(text)
+            answers.append((text, kwargs))
             return SimpleNamespace(message_id=8500 + len(answers))
 
         message = SimpleNamespace(
@@ -357,7 +358,24 @@ class MediaForwardingTest(unittest.IsolatedAsyncioTestCase):
 
         group_texts = "\n".join(self.session.texts_to(ADMIN_GROUP_ID))
         self.assertIn("Ivan\nПривет", group_texts)
-        self.assertTrue(any("создано" in text for text in answers))
+        self.assertTrue(
+            any("Ваш запрос принят" in text for text, _ in answers),
+            answers,
+        )
+        self.assertFalse(
+            any("Ответ придёт сюда" in text for text, _ in answers),
+            answers,
+        )
+        confirmation_text, confirmation_kwargs = next(
+            (text, kwargs) for text, kwargs in answers if "Ваш запрос принят" in text
+        )
+        ticket = await repo.get_latest_open_ticket_for_user(self.conn, self.user["id"])
+        self.assertIsNotNone(ticket)
+        self.assertIn(f"#{ticket['public_ref']}", confirmation_text)
+        self.assertEqual(confirmation_text.count(f"#{ticket['public_ref']}"), 1)
+        self.assertNotIn("Reply", confirmation_text)
+        self.assertNotIn("Карточка", confirmation_text)
+        self.assertIsNone(confirmation_kwargs.get("reply_markup"))
 
 
 if __name__ == "__main__":

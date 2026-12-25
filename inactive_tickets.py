@@ -268,21 +268,10 @@ async def update_ticket_card(bot: Bot, conn, ticket) -> None:
     if card is None:
         logger.warning("[INACTIVE] card mapping not found ticket=%s", ticket_id)
         return
-    access_tags = None
-    category_id = _field(ticket, "category_id")
-    if category_id is not None:
-        admins = await repo.get_admins_by_category(
-            conn, int(category_id), include_universal=True
-        )
-        access_tags = [
-            _field(admin, "display_tag")
-            for admin in admins
-            if _field(admin, "is_active", 1)
-        ]
+    details = await repo.get_ticket_details(conn, ticket_id) or ticket
     card_text = _ticket_card_text(
-        ticket,
-        category_name=_field(ticket, "category_name"),
-        access_tags=access_tags,
+        details,
+        preview=await repo.get_ticket_preview(conn, ticket_id),
     )
     try:
         await bot.edit_message_text(

@@ -15,6 +15,11 @@ from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
+)
 
 from announce import router as announce_router
 from config import settings
@@ -43,6 +48,7 @@ from meeting import MeetingActivityMiddleware, meeting_worker, router as meeting
 from middlewares.sos_blocker import SOS_BLOCKER
 from sos_manager import SOS_COOLDOWN_SECONDS
 from admin_handlers import router as admin_panel_router
+from admin_shift_panel import router as admin_shift_panel_router
 from broadcast_handlers import router as broadcast_router
 from health_handlers import router as health_router
 from lock_chat_handlers import LockBlockMiddleware, router as lock_chat_router
@@ -123,6 +129,7 @@ def build_dispatcher() -> Dispatcher:
         summons_router,
         meeting_router,
         admin_panel_router,
+        admin_shift_panel_router,
         schedule_router,
         broadcast_router,
         health_router,
@@ -368,6 +375,36 @@ def _spawn_workers(bot: Bot) -> list[asyncio.Task]:
     ]
 
 
+def _merge_command_lists(
+    default: list[BotCommand], private: list[BotCommand]
+) -> list[BotCommand]:
+    """Склеивает списки команд без дублей и гарантирует /panel."""
+    merged = list(private)
+    seen = {command.command for command in merged}
+    for command in default:
+        if command.command not in seen:
+            merged.append(command)
+            seen.add(command.command)
+    if "panel" not in seen:
+        merged.append(
+            BotCommand(command="panel", description="Панель управления (только ЛС)")
+        )
+    return merged
+
+
+async def _sync_panel_command(bot: Bot) -> None:
+    """Держит /panel в списке команд для ЛС и по умолчанию."""
+    try:
+        default = await bot.get_my_commands(scope=BotCommandScopeDefault()) or []
+        private = await bot.get_my_commands(scope=BotCommandScopeAllPrivateChats()) or []
+        merged = _merge_command_lists(default, private)
+        await bot.set_my_commands(merged, scope=BotCommandScopeDefault())
+        await bot.set_my_commands(merged, scope=BotCommandScopeAllPrivateChats())
+        logger.info("[CMDS] /panel в списке команд (%d команд)", len(merged))
+    except Exception:
+        logger.exception("[CMDS] Не удалось обновить список команд (/panel)")
+
+
 async def run_bot() -> None:
     """Инициализирует БД и запускает polling."""
     conn = await init_db()
@@ -380,6 +417,7 @@ async def run_bot() -> None:
             logger.exception("Не удалось загрузить статусы стажёров в память")
         await refresh_trigger_cache(conn)
         bot = Bot(settings.bot_token)
+        await _sync_panel_command(bot)
         dispatcher = build_dispatcher()
         monitor = get_health_monitor()
         monitor.set_bot(bot)

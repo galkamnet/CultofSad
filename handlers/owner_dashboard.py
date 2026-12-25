@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from aiogram.enums import ChatType
@@ -41,6 +42,7 @@ import repositories as repo
 import runtime
 import security
 from config import OWNER_TIMEZONE, settings
+from admin_keyboards import admin_shift_button
 from dashboard_service import get_dashboard_data
 from database import get_conn
 from dnd_handlers import parse_dnd_duration
@@ -104,6 +106,7 @@ PANEL_KEYS = (
     "panel_chat_id",
     "panel_message_id",
     "panel_private",
+    "panel_parse_mode",
 )
 
 # Актуальный id сообщения панели для (chat_id, user_id). Нужен фильтру Reply,
@@ -168,6 +171,21 @@ def _button(text: str, callback_data: str) -> InlineKeyboardButton:
     )
 
 
+# Все символы, которые Telegram требует экранировать в MarkdownV2,
+# плюс < > и \ (для полноты).
+_MD_SPECIAL = re.compile(r"([\\\[\]()*_~`>#+\-=|!{}.<>])")
+
+
+def _md(value: object) -> str:
+    """Экранирует динамическое значение для MarkdownV2.
+
+    Замена через lambda, чтобы шаблон re.sub не трактовал \1 как
+    ссылку на группу и не терял экранирование.
+    """
+    escaped = _MD_SPECIAL.sub(lambda match: "\\" + match.group(1), str(value))
+    # Защита от двойного экранирования: один backslash остаётся одинарным.
+    return escaped.replace("\\\\", "\\")
+
 def _input_cancel_keyboard() -> InlineKeyboardMarkup:
     """Кнопка отмены в шагах ввода Reply (все подразделы обязаны иметь «Назад»)."""
     builder = InlineKeyboardBuilder()
@@ -199,6 +217,20 @@ def _is_owner(admin: Any) -> bool:
     if tg_id in {int(x) for x in settings.owner_ids}:
         return True
     return str(_field(admin, "role")) == "owner"
+
+
+class IsOwnerFilter(Filter):
+    """Разрешает /panel в dashboard_router только владельцу.
+
+    co_owner/админы не должны попадать сюда: они должны дойти до
+    ролевого хендлера в owner_router (owner_handlers.cmd_panel).
+    """
+
+    async def __call__(self, message: Message) -> bool:
+        if message.from_user is None:
+            return False
+        admin = await repo.get_admin_by_tg_id(_conn(), message.from_user.id)
+        return bool(admin) and bool(_field(admin, "is_active", 1)) and _is_owner(admin)
 
 
 def _msk_hhmm(value: Any) -> str:
@@ -299,6 +331,7 @@ async def _edit_message(
     message_id: int,
     text: str,
     keyboard: InlineKeyboardMarkup | None = None,
+    parse_mode: str | None = None,
 ) -> int | None:
     """Редактирует панель; при невозможности — отправляет новое сообщение.
 
@@ -310,6 +343,7 @@ async def _edit_message(
             message_id=message_id,
             text=_clip(text),
             reply_markup=keyboard,
+            parse_mode=parse_mode,
         )
         return int(message_id)
     except TelegramAPIError as exc:
@@ -344,7 +378,12 @@ async def _render(
         logger.warning("Панель без panel_message_id: пропускаю рендер")
         return
     new_id = await _edit_message(
-        bot, int(chat_id), int(message_id), text, keyboard
+        bot,
+        int(chat_id),
+        int(message_id),
+        text,
+        keyboard,
+        parse_mode=data.get("panel_parse_mode"),
     )
     if new_id and new_id != int(message_id):
         if data.get("tg_user_id"):
@@ -608,130 +647,59 @@ def _private_cabinet_text(admin: Any, *, notice: str | None = None) -> str:
 
 
 def _private_keyboard(admin: Any) -> InlineKeyboardMarkup:
-    """Клавиатура личного кабинета: без групповой статистики и управления командой."""
+    """Клавиатура устаревшего личного кабинета (совместимость)."""
     builder = InlineKeyboardBuilder()
-    builder.row(
-        _button("💾 Создать бэкап", "dash:security:backup"),
-        _button("📜 Логи входов", "dash:security:logs"),
-    )
-    builder.row(
-        _button("🚨 SOS / Тишина", "owner:sos_stop"),
-        _button("▶️ Запустить", "owner:sos_start"),
-    )
-    builder.row(
-        _button("🏷️ Сменить мой тег", "owner:my_tag"),
-        _button("👥 Добавить админа", "dash:mgmt:add"),
-    )
-    if _is_owner(admin):
-        builder.row(
-            _button("📒 Мои заметки", "owner_notes"),
-            _button("ℹ️ О боте", "owner:about"),
-        )
-    else:
-        builder.row(_button("ℹ️ О боте", "owner:about"))
-    builder.row(
-        _button("📝 Шаблоны", "dash:hk:list:0"),
-        _button("⚡️ Триггеры", "owner:triggers"),
-    )
+    builder.row(_button("🏷️ Мой тег", "owner:my_tag"))
+    builder.row(_button("ℹ️ О боте", "owner:about"))
     return builder.as_markup()
 
 
 def _private_owner_panel_text(
     data: Any, admin: Any, *, notice: str | None = None
 ) -> str:
-    """Расширенная панель владельца в ЛС: сводка, реестр, заметки, настройки."""
-    import html as _html
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
+    """Приватная панель владельца: MarkdownV2, без HTML-тегов.
 
-    def esc(value: object) -> str:
-        return _html.escape(str(value if value is not None else ""), quote=False)
-
-    def rest_ms(value: object) -> str:
-        if not value:
-            return "—"
-        try:
-            moment = datetime.fromtimestamp(int(value), tz=timezone.utc)
-        except (TypeError, ValueError, OverflowError):
-            return "—"
-        return moment.astimezone(ZoneInfo(OWNER_TIMEZONE)).strftime("%d.%m %H:%M")
-
-    lines = ["👑 <b>ПАНЕЛЬ ВЛАДЕЛЬЦА</b>", ""]
+    Сводка сфокусирована на команде: кто на смене, сколько отдыхают/DND
+    и сколько активных тикетов. Технические настройки и дублирующиеся
+    счётчики не дублируются — они живут в соответствующих разделах.
+    """
+    tags = list(getattr(data, "on_shift_tags", None) or [])
+    visible = tags[:30]
+    lines = ["👑 *ПАНЕЛЬ ВЛАДЕЛЬЦА*", ""]
     if notice:
-        lines.extend([f"✅ {esc(notice)}", ""])
+        lines.extend([f"✅ {_md(notice)}", ""])
     lines.append(
-        f"👤 {_display_mention(admin)} | Роль: Владелец | "
-        f"{_dnd_toggle_label(admin)} | "
-        f"🤖 Бот: {'⏸ Пауза (тех. работы)' if runtime.is_paused() else '🟢 Активен'}"
+        f"👤 {_md(_display_mention(admin))} · *Роль:* {_md(_role_label(data.role))}"
     )
     lines.extend(
         [
             "",
-            "📊 <b>Сводка:</b>",
-            f"• Открытых тикетов: {data.stats.get('open_tickets', 0)} "
-            f"({data.stats.get('critical_tickets', 0)} 🔴)",
-            f"• Админов в строю: {data.stats.get('in_service', 0)} "
-            f"(отдыхают {data.stats.get('resting', 0)}, DND {data.stats.get('dnd', 0)})",
-            f"• Мои активные тикеты: {data.my_active_tickets}",
-            f"• Заметок: {data.notes_total}",
-            "",
-            "🛌 <b>Реестр отдыха:</b>",
-            f"• Отдыхают: {len(data.rest_records)}",
+            "👥 *На смене:* "
+            + (", ".join(_md(tag) for tag in visible) if visible else "нет активных"),
+            f"🛌 *Отдыхающих:* "
+            f"{_md(str(int(data.stats.get('resting', 0))))} · "
+            f"*DND:* {_md(str(int(data.stats.get('dnd', 0))))}",
+            f"🎫 *Активных тикетов:* "
+            f"{_md(str(int(data.stats.get('open_tickets', 0))))}",
         ]
     )
-    for entry in data.rest_records[:10]:
-        reason = esc(entry.reason)[:200]
-        lines.append(
-            f"• @{esc(entry.admin_name)} — до {rest_ms(entry.return_at)} MSK [{reason}]"
-        )
-    if len(data.rest_records) > 10:
-        lines.append(f"• …и ещё {len(data.rest_records) - 10}")
-    lines.extend(
-        [
-            "",
-            "🧰 <b>Настройки:</b> "
-            f"антиспам {settings.spam_max_tickets} тикетов / "
-            f"{settings.spam_window_minutes} мин · "
-            f"блокировка {settings.spam_block_duration_minutes} мин",
-            "",
-            "Выберите раздел:",
-        ]
-    )
+    if len(tags) > len(visible):
+        lines.append(f"… и ещё {_md(str(len(tags) - len(visible)))}")
+    lines.extend(["", "Выберите раздел:"])
     return "\n".join(lines)
 
 
-def _private_owner_panel_keyboard(admin: Any) -> InlineKeyboardMarkup:
+def _private_owner_panel_keyboard(_admin: Any) -> InlineKeyboardMarkup:
+    """Клавиатура панели владельца: 4 кнопки, 2 ряда."""
     builder = InlineKeyboardBuilder()
     builder.row(
-        _button("🛌 Отдыхающие", "rest:list:0"),
-        _button("📒 Мои заметки", "owner_notes"),
+        _button("👥 Состав", "dash:mgmt:admins:0"),
+        _button("🏷️ Мой тег", "owner:my_tag"),
     )
     builder.row(
-        _button("⚙️ Настройки", "dash:mgmt:settings"),
-        _button("📈 Статистика", "dash:project:stats"),
+        _button("📊 Статистика команды", "dash:team:0"),
+        _button("🛡️ Безопасность", "dash:security"),
     )
-    builder.row(_button("📊 Статистика админов", "dash:stats"))
-    builder.row(
-        _button("🔒 Безопасность", "dash:security"),
-        _button("💾 Создать бэкап", "dash:security:backup"),
-    )
-    builder.row(
-        _button("📜 Логи входов", "dash:security:logs"),
-        _button("🏷️ Сменить мой тег", "owner:my_tag"),
-    )
-    builder.row(
-        _button("🚨 SOS / Тишина", "owner:sos_stop"),
-        _button("▶️ Запустить", "owner:sos_start"),
-    )
-    builder.row(
-        _button("👥 Добавить админа", "dash:mgmt:add"),
-        _button("📝 Шаблоны", "dash:hk:list:0"),
-    )
-    builder.row(
-        _button("⚡️ Триггеры", "owner:triggers"),
-        _button("ℹ️ О боте", "owner:about"),
-    )
-    builder.row(_button("🔄 Обновить", "dash:menu"))
     return builder.as_markup()
 
 
@@ -740,9 +708,10 @@ async def render_owner_dashboard(
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Единый адаптивный рендер панели.
 
-    ЛС + владелец -> расширенная панель (сводка, реестр, заметки, настройки).
-    ЛС + админ -> устаревший личный кабинет (совместимость, deprecated).
-    Группа -> системная панель (для старого /dashboard; новая группа — group_dashboard).
+    ЛС + владелец -> панель команды (сводка: смена, отдых/DND, тикеты)
+    и клавиатура разделов. ЛС + админ -> устаревший личный кабинет
+    (совместимость, deprecated). Группа -> системная панель (для старого
+    /dashboard; новая группа — group_dashboard).
     """
     if chat_type == ChatType.PRIVATE:
         if _is_owner(admin):
@@ -1074,18 +1043,38 @@ def _team_text(
     total_pages: int,
     total_active: int,
     *,
+    stats_map: dict[int, dict[str, Any]] | None = None,
+    norm_map: dict[int, int] | None = None,
     notice: str | None = None,
 ) -> str:
     lines = ["📊 СТАТИСТИКА КОМАНДЫ", ""]
     if notice:
         lines.extend([f"✅ {notice}", ""])
-    lines.append(
-        f"Активных админов: {int(total_active)} · страница {page + 1}/{total_pages}"
-    )
+    lines.append("Период: Неделя (Пн–Вс МСК)")
+    lines.append(f"Активных админов: {int(total_active)} · страница {page + 1}/{total_pages}")
     lines.append("")
     if not rows:
         lines.append("Нет активных админов.")
         return "\n".join(lines)
+    limit = int(settings.admin_weekly_message_norm)
+    if stats_map is not None:
+        lines.append("Админ | Сообщ. | Взято | Закрыто | Ср. ответ | Рейтинг | Норма")
+        for admin in rows:
+            admin_id = int(_field(admin, "id"))
+            stats = stats_map.get(admin_id, {})
+            norm = int((norm_map or {}).get(admin_id, 0))
+            norm_emoji = "✅" if norm >= limit else "🔴"
+            rating = stats.get("feedback_rating")
+            rating_text = f"{float(rating):.2f} / 3" if rating is not None else "—"
+            tag = str(_field(admin, "display_tag") or "—").lstrip("#@")
+            lines.append(
+                f"@{tag} | {int(stats.get('messages_count', 0) or 0)} | "
+                f"{int(stats.get('tickets_taken', 0) or 0)} | "
+                f"{int(stats.get('tickets_closed', 0) or 0)} | "
+                f"{_fmt_minutes(stats.get('avg_first_response'))} | "
+                f"{rating_text} | {norm}/{limit} {norm_emoji}"
+            )
+        lines.append("")
     for admin in rows:
         admin_id = int(_field(admin, "id"))
         lines.append(f"👤 {_display_mention(admin)} | Роль: {_stats_role_label(admin)}")
@@ -1093,6 +1082,21 @@ def _team_text(
             f"📊 Тикетов: {int(closed_map.get(admin_id, 0))} | "
             f"Наград выдал: {int(rewards_map.get(admin_id, 0))}"
         )
+        if stats_map is not None:
+            stats = stats_map.get(admin_id, {})
+            norm = int((norm_map or {}).get(admin_id, 0))
+            norm_emoji = "✅" if norm >= limit else "🔴"
+            rating = stats.get("feedback_rating")
+            rating_text = f"{float(rating):.2f} / 3" if rating is not None else "—"
+            lines.append(
+                f"📨 Сообщений: {int(stats.get('messages_count', 0) or 0)} | "
+                f"Взято: {int(stats.get('tickets_taken', 0) or 0)} | "
+                f"Закрыто: {int(stats.get('tickets_closed', 0) or 0)}"
+            )
+            lines.append(
+                f"⏱ Ср. ответ: {_fmt_minutes(stats.get('avg_first_response'))} | "
+                f"Рейтинг: {rating_text} | Норма: {norm}/{limit} {norm_emoji}"
+            )
         lines.append("")
     return "\n".join(lines).rstrip()
 
@@ -1169,8 +1173,6 @@ def _mgmt_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(_button("👥 Админы", "dash:mgmt:admins:0"))
     builder.row(_button("📊 Статистика админов", "dash:team:0"))
-    builder.row(_button("➕ Добавить админа", "dash:mgmt:add"))
-    builder.row(_button("⚙️ Глобальные настройки", "dash:mgmt:settings"))
     builder.row(_button("📜 Аудит", "dash:mgmt:audit:0"))
     builder.row(_button("⬅️ Назад", "dash:menu"))
     return builder.as_markup()
@@ -1179,10 +1181,14 @@ def _mgmt_keyboard() -> InlineKeyboardMarkup:
 def _admins_text(
     rows: list[Any], page: int, total_pages: int, *, notice: str | None = None
 ) -> str:
-    lines = ["👥 АДМИНИСТРАЦИЯ", ""]
+    lines = ["👥 СОСТАВ АДМИНИСТРАТОРОВ", ""]
     if notice:
-        lines.extend([f"✅ {notice}", ""])
+        lines.extend([f"✅ {_md(notice)}", ""])
     lines.append(f"Всего: {len(rows)} · страница {page + 1}/{total_pages}")
+    lines.append(
+        "Удаление доступно только для обычных админов; "
+        "владелец и совладелец не удаляются."
+    )
     lines.append("")
     for offset, admin in enumerate(rows, start=1):
         active = bool(_field(admin, "is_active", 1))
@@ -1201,16 +1207,34 @@ def _admins_text(
     return "\n".join(lines)
 
 
-def _admins_keyboard(rows: list[Any], page: int, total_pages: int) -> InlineKeyboardMarkup:
+def _admins_keyboard(
+    rows: list[Any],
+    page: int,
+    total_pages: int,
+    actor_id: int,
+) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    owner_ids = {int(x) for x in settings.owner_ids}
+    # Добавление — первая кнопка раздела.
+    builder.row(_button("➕ Добавить админа", "dash:mgmt:add"))
     start = page * TEAM_PAGE_SIZE
     for admin in rows[start : start + TEAM_PAGE_SIZE]:
         admin_id = int(_field(admin, "id"))
         tag = str(_field(admin, "display_tag"))
-        builder.row(
-            _button(f"👤 {tag}", f"dash:mgmt:admin:{admin_id}"),
-            _button("📈 Стат", f"dash:admin_stats:{admin_id}:{page}"),
+        role = str(_field(admin, "role"))
+        can_delete = (
+            role == "admin"
+            and admin_id != actor_id
+            and int(_field(admin, "tg_user_id")) not in owner_ids
         )
+        if can_delete:
+            builder.row(
+                _button(f"👤 {tag}", f"dash:mgmt:admin:{admin_id}"),
+                _button("❌ Удалить", f"dash:mgmt:delete:{admin_id}"),
+            )
+        else:
+            # Владелец/совладелец (и сам актор) не удаляются.
+            builder.row(_button(f"👤 {tag}", f"dash:mgmt:admin:{admin_id}"))
     nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(_button("◀️", f"dash:mgmt:admins:{page - 1}"))
@@ -1218,9 +1242,7 @@ def _admins_keyboard(rows: list[Any], page: int, total_pages: int) -> InlineKeyb
         nav.append(_button("▶️", f"dash:mgmt:admins:{page + 1}"))
     if nav:
         builder.row(*nav)
-    builder.row(_button("➕ Добавить", "dash:mgmt:add"))
-    builder.row(_button("📜 Аудит", "dash:mgmt:audit:0"))
-    builder.row(_button("⬅️ Назад", "dash:mgmt"))
+    builder.row(_button("⬅️ В меню", "dash:menu"))
     return builder.as_markup()
 
 
@@ -1454,6 +1476,12 @@ async def _render_admin_stats_list(
         int(row["id"]): await repo.count_user_rewards_by_admin(conn, int(row["id"]))
         for row in active_rows
     }
+    stats_map: dict[int, dict[str, Any]] = {}
+    norm_map: dict[int, int] = {}
+    for row in active_rows:
+        admin_id = int(_field(row, "id"))
+        stats_map[admin_id] = await repo.get_admin_stats(conn, admin_id, "week")
+        norm_map[admin_id] = await repo.get_admin_norm_count(conn, admin_id)
     total_pages = max(1, math.ceil(len(active_rows) / TEAM_PAGE_SIZE))
     page = max(0, min(page, total_pages - 1))
     page_rows = active_rows[page * TEAM_PAGE_SIZE : (page + 1) * TEAM_PAGE_SIZE]
@@ -1468,6 +1496,8 @@ async def _render_admin_stats_list(
             page,
             total_pages,
             len(active_rows),
+            stats_map=stats_map,
+            norm_map=norm_map,
             notice=notice,
         ),
         _team_keyboard(page_rows, page, total_pages),
@@ -1541,7 +1571,7 @@ async def _render_admins(
         state,
         bot,
         _admins_text(rows, page, total_pages, notice=notice),
-        _admins_keyboard(rows, page, total_pages),
+        _admins_keyboard(rows, page, total_pages, int(data["admin_id"])),
     )
     return True
 
@@ -1667,13 +1697,31 @@ async def _avg_first_response(admin_id: int, period: str) -> float | None:
 # --- /dashboard и навигация --------------------------------------------------
 
 
-@router.message(Command("panel"))
+@router.message(Command("panel"), F.chat.type != ChatType.PRIVATE)
+async def cmd_panel_group(message: Message) -> None:
+    """В группе /panel недоступна: подсказка перейти в ЛС."""
+    print(
+        "PANEL HANDLER REACHED",
+        "dashboard_group",
+        getattr(message.from_user, "id", None),
+        message.chat.type,
+    )
+    await message.answer("Эта команда доступна только в личных сообщениях.")
+
+
+@router.message(Command("panel"), IsOwnerFilter())
 async def cmd_panel(message: Message, state: FSMContext, bot: Bot) -> None:
     """/panel — только ЛС владельца. Админ в ЛС получает подсказку /dashboard.
 
     Старая логика /panel (личный кабинет) помечена @deprecated и остаётся
     в коде как fallback; новый вход использует расширенную панель.
     """
+    print(
+        "PANEL HANDLER REACHED",
+        "dashboard_router",
+        getattr(message.from_user, "id", None),
+        message.chat.type,
+    )
     if message.chat.type != ChatType.PRIVATE:
         await message.answer("Эта команда доступна только в личных сообщениях.")
         return
@@ -1705,7 +1753,14 @@ async def _start_panel(
     old_id = data.get("panel_message_id")
     old_chat = int(data.get("panel_chat_id") or 0)
     if old_id and old_chat == chat_id:
-        new_id = await _edit_message(bot, chat_id, int(old_id), text, keyboard)
+        new_id = await _edit_message(
+            bot,
+            chat_id,
+            int(old_id),
+            text,
+            keyboard,
+            parse_mode="MarkdownV2",
+        )
         if new_id:
             await state.set_data(
                 {
@@ -1714,6 +1769,7 @@ async def _start_panel(
                     "panel_chat_id": chat_id,
                     "panel_message_id": new_id,
                     "panel_private": message.chat.type == ChatType.PRIVATE,
+                    "panel_parse_mode": "MarkdownV2",
                 }
             )
             _PANELS[(chat_id, int(admin["tg_user_id"]))] = int(new_id)
@@ -1721,7 +1777,11 @@ async def _start_panel(
             _log_login(message, success=True)
             return
     try:
-        sent = await message.answer(text, reply_markup=keyboard)
+        sent = await message.answer(
+            text,
+            reply_markup=keyboard,
+            parse_mode="MarkdownV2",
+        )
     except Exception:
         logger.exception("Не удалось отправить панель в chat=%s", chat_id)
         return
@@ -1732,6 +1792,7 @@ async def _start_panel(
             "panel_chat_id": chat_id,
             "panel_message_id": int(sent.message_id),
             "panel_private": message.chat.type == ChatType.PRIVATE,
+            "panel_parse_mode": "MarkdownV2",
         }
     )
     _PANELS[(chat_id, int(admin["tg_user_id"]))] = int(sent.message_id)
@@ -1750,30 +1811,17 @@ def _dnd_toggle_label(admin: Any) -> str:
 
 def _main_keyboard(admin: Any, *, private: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    stats_callback = "dash:team:0" if _is_owner(admin) else "dash:stats"
+    stats_label = "📊 Статистика команды" if _is_owner(admin) else "📈 Статистика"
     builder.row(
         _button(_dnd_toggle_label(admin), "dash:dnd:toggle"),
-        _button("📝 Шаблоны", "dash:hk:list:0"),
+        _button(stats_label, stats_callback),
     )
     if _is_owner(admin) and private:
         # Личный блокнот доступен только в ЛС и только владельцу.
         builder.row(_button("📒 Мои заметки", "owner_notes"))
-    builder.row(
-        _button("⚡️ Триггеры", "owner:triggers"),
-        _button(
-            "📈 Статистика",
-            "dash:project:stats" if _is_owner(admin) else "dash:stats",
-        ),
-    )
     if _is_owner(admin):
-        builder.row(_button("📊 Статистика админов", "dash:stats"))
-        if runtime.is_running():
-            builder.row(_button("🚨 SOS / Стоп", "owner:sos_stop"))
-        else:
-            builder.row(_button("▶️ Запустить бота", "owner:sos_start"))
-        builder.row(
-            _button("👥 Управление командой", "dash:mgmt:admins:0"),
-            _button("⚙️ Глобальные настройки", "dash:mgmt:settings"),
-        )
+        builder.row(_button("👥 Состав", "dash:mgmt:admins:0"))
         builder.row(_button("🔒 Безопасность", "dash:security"))
     return builder.as_markup()
 
@@ -2586,22 +2634,106 @@ async def cb_project_stats_refresh(
     await _render_project_stats(state, bot, notice="Данные обновлены")
 
 
+async def _render_team_direct(
+    callback: CallbackQuery,
+    bot: Bot,
+    *,
+    page: int = 0,
+) -> bool:
+    """Рендер командной таблицы без FSM (для старых панелей /panel)."""
+    conn = _conn()
+    rows = await repo.list_admins_with_categories(conn)
+    active_rows = [row for row in rows if bool(_field(row, "is_active", 1))]
+    closed_map = await repo.get_closed_tickets_counts_by_admin(conn)
+    rewards_map = {
+        int(row["id"]): await repo.count_user_rewards_by_admin(conn, int(row["id"]))
+        for row in active_rows
+    }
+    stats_map: dict[int, dict[str, Any]] = {}
+    norm_map: dict[int, int] = {}
+    for row in active_rows:
+        admin_id = int(_field(row, "id"))
+        stats_map[admin_id] = await repo.get_admin_stats(conn, admin_id, "week")
+        norm_map[admin_id] = await repo.get_admin_norm_count(conn, admin_id)
+    total_pages = max(1, math.ceil(len(active_rows) / TEAM_PAGE_SIZE))
+    page = max(0, min(page, total_pages - 1))
+    page_rows = active_rows[page * TEAM_PAGE_SIZE : (page + 1) * TEAM_PAGE_SIZE]
+    text = _team_text(
+        page_rows,
+        closed_map,
+        rewards_map,
+        page,
+        total_pages,
+        len(active_rows),
+        stats_map=stats_map,
+        norm_map=norm_map,
+    )
+    builder = _team_keyboard(page_rows, page, total_pages)
+    builder.row(_button("⬅️ В панель", "adm:panel"))
+    if callback.message is not None:
+        try:
+            await callback.message.edit_text(text, reply_markup=builder.as_markup())
+        except Exception:
+            logger.exception("Не удалось обновить команду в старой панели")
+    await callback.answer()
+    return True
+
+
 @router.callback_query(F.data.startswith("dash:team:"), )
 async def cb_team(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     prepared = await _cb_prepared(callback, state)
-    if prepared is None:
+    if prepared is not None:
+        admin, _ = prepared
+        if not _is_owner(admin):
+            await callback.answer("⛔ Только для владельца.", show_alert=True)
+            return
+        await callback.answer()
+        try:
+            page = int((callback.data or "").rsplit(":", 1)[-1])
+        except ValueError:
+            page = 0
+        if not await _render_team(state, bot, page=page):
+            await callback.answer("⛔ Только для владельца.", show_alert=True)
         return
-    admin, data = prepared
-    if not _is_owner(admin):
-        await callback.answer("⛔ Только для владельца.", show_alert=True)
+
+    # Старые панели /panel не имеют FSM-состояния дашборда: разрешаем
+    # командную таблицу владельцу по ID пользователя.
+    if (callback.data or "").startswith("dash:team:"):
+        admin = await repo.get_admin_by_tg_id(_conn(), callback.from_user.id)
+        if admin is not None and _is_owner(admin):
+            try:
+                page = int((callback.data or "").rsplit(":", 1)[-1])
+            except ValueError:
+                page = 0
+            if await _render_team_direct(callback, bot, page=page):
+                return
+    await callback.answer("Панель устарела. Откройте /dashboard.", show_alert=True)
+
+
+async def _render_admin_stats_direct(
+    callback: CallbackQuery,
+    admin_id: int,
+    page: int,
+) -> None:
+    """Детали статистики админа без FSM (для старых панелей /panel)."""
+    conn = _conn()
+    admin = await repo.get_admin_by_id(conn, admin_id)
+    if admin is None:
+        await callback.answer("Администратор не найден.", show_alert=True)
         return
+    reward_count = await repo.count_user_rewards_by_admin(conn, admin_id)
+    last_rewards = await repo.list_user_rewards_by_admin(conn, admin_id, limit=1)
+    closed_tickets = await repo.count_closed_tickets_by_admin(conn, admin_id)
+    rating = await repo.get_admin_feedback_rating(conn, admin_id)
+    text = _admin_stats_text(
+        admin,
+        reward_count=reward_count,
+        last_reward=last_rewards[0] if last_rewards else None,
+        closed_tickets=closed_tickets,
+        rating_average=rating["average"],
+    )
+    await callback.message.edit_text(text, reply_markup=_admin_stats_keyboard(page))
     await callback.answer()
-    try:
-        page = int((callback.data or "").rsplit(":", 1)[-1])
-    except ValueError:
-        page = 0
-    if not await _render_team(state, bot, page=page):
-        await callback.answer("⛔ Только для владельца.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("dash:admin_stats:"))
@@ -2609,13 +2741,6 @@ async def cb_admin_stats(
     callback: CallbackQuery, state: FSMContext, bot: Bot
 ) -> None:
     prepared = await _cb_prepared(callback, state)
-    if prepared is None:
-        return
-    admin, _ = prepared
-    if not _is_owner(admin):
-        await callback.answer("⛔ Только для владельца.", show_alert=True)
-        return
-    await callback.answer()
     try:
         _, _, admin_id_text, page_text = (callback.data or "").split(":")
         admin_id = int(admin_id_text)
@@ -2623,6 +2748,22 @@ async def cb_admin_stats(
     except ValueError:
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
+
+    if prepared is None:
+        # Старые панели /panel не имеют FSM-состояния дашборда.
+        admin = await repo.get_admin_by_id(_conn(), admin_id)
+        if admin is not None and _is_owner(admin):
+            await callback.answer()
+            await _render_admin_stats_direct(callback, admin_id, page)
+            return
+        await callback.answer("⛔ Только для владельца.", show_alert=True)
+        return
+
+    admin, _ = prepared
+    if not _is_owner(admin):
+        await callback.answer("⛔ Только для владельца.", show_alert=True)
+        return
+    await callback.answer()
     if not await _render_admin_stats_detail(
         state, bot, admin_id=admin_id, page=page
     ):
@@ -2723,53 +2864,57 @@ async def _require_owner_callback(callback: CallbackQuery, admin: Any) -> bool:
     return False
 
 
-def _security_text(
-    info: dict[str, Any] | None = None, *, notice: str | None = None
-) -> str:
-    if info is None:
-        info = {}
-    lines = ["🔒 СИСТЕМНЫЙ МОНИТОР", ""]
-    if info.get("ok"):
-        lines.append("📊 Статус БД: 🟢 OK (Целостность проверена)")
-    else:
-        lines.append("📊 Статус БД: 🔴 Требует внимания")
-        if info.get("error"):
-            lines.append(f"   ⚠️ {info['error']}")
-    lines.append(f"💾 Размер базы: {security.format_size(info.get('size_bytes'))}")
-    lines.append(
-        f"📅 Последний бэкап: {info.get('last_backup_label') or 'бэкапов пока нет'}"
-    )
-    lines.append(f"👥 Активных сессий: {int(info.get('active_sessions') or 0)}")
-    lines.append(
-        f"🗂 Бэкапов на диске: {int(info.get('backups_count') or 0)} "
-        f"(остаются последние {security.BACKUP_KEEP})"
-    )
+def _security_text(*, notice: str | None = None) -> str:
+    lines = ["🔒 БЕЗОПАСНОСТЬ", ""]
     if notice:
-        lines.extend(["", notice])
-    lines.extend(["", f"🕐 Проверка: {security.now_label()}", "", "⚡ ДЕЙСТВИЯ:"])
+        lines.extend([f"✅ {_md(notice)}", ""])
+    lines.append("Выберите раздел:")
     return "\n".join(lines)
 
 
 async def _security_view(*, notice: str | None = None) -> str:
-    """Текст монитора; сбой проверки не должен падать обработчик."""
-    try:
-        info = await security.check_db_health()
-    except Exception as exc:  # noqa: BLE001 — панель не должна ломаться
-        logger.exception("[SECURITY] check_db_health failed")
-        return (
-            "🔒 СИСТЕМНЫЙ МОНИТОР\n\n"
-            f"🔴 Не удалось получить состояние БД: {exc}\n\n"
-            "⬅️ В меню"
-        )
-    return _security_text(info, notice=notice)
+    return _security_text(notice=notice)
 
 
 def _security_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.row(_button("💾 Создать бэкап сейчас", "dash:security:backup"))
-    builder.row(_button("📜 Логи входов", "dash:security:logs"))
-    builder.row(_button("🚫 Экстренный стоп", "dash:security:stop"))
+    builder.row(
+        _button("📜 Логи", "dash:security:logs"),
+        _button("🔑 Настройки доступа", "dash:security:access"),
+    )
     builder.row(_button("⬅️ В меню", "dash:menu"))
+    return builder.as_markup()
+
+
+def _access_text(rows: list[Any], *, notice: str | None = None) -> str:
+    owners = [a for a in rows if str(_field(a, "role")) in {"owner", "co_owner"}]
+    active_admins = [
+        a
+        for a in rows
+        if str(_field(a, "role")) == "admin" and bool(_field(a, "is_active", 1))
+    ]
+    inactive = [a for a in rows if not bool(_field(a, "is_active", 1))]
+    lines = ["🔑 НАСТРОЙКИ ДОСТУПА", ""]
+    if notice:
+        lines.extend([f"✅ {_md(notice)}", ""])
+    lines.append(f"Владельцы/совладельцы: {len(owners)}")
+    lines.append(f"Администраторы: {len(active_admins)}")
+    lines.append(f"Деактивированные: {len(inactive)}")
+    lines.append(
+        f"OWNER_IDS: {', '.join(str(x) for x in settings.owner_ids) or '—'}"
+    )
+    lines.extend(
+        ["", "Управление составом — в разделе «Состав».", "", "Выберите действие:"]
+    )
+    return "\n".join(lines)
+
+
+def _access_keyboard() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        _button("👥 Состав", "dash:mgmt:admins:0"),
+        _button("⬅️ К безопасности", "dash:security"),
+    )
     return builder.as_markup()
 
 
@@ -2822,14 +2967,14 @@ def _security_logins_text(entries: list[dict[str, Any]]) -> str:
         if entry.get("detail"):
             lines.append(f"    {str(entry['detail'])[:200]}")
     lines.extend(
-        ["", "Полный лог: logs/security.log", "", "⬅️ К монитору", ""]
+        ["", "Полный лог: logs/security.log", "", "⬅️ К безопасности", ""]
     )
     return "\n".join(lines)
 
 
 def _security_logs_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.row(_button("⬅️ К монитору", "dash:security"))
+    builder.row(_button("⬅️ К безопасности", "dash:security"))
     builder.row(_button("⬅️ В меню", "dash:menu"))
     return builder.as_markup()
 
@@ -2866,6 +3011,21 @@ async def cb_security(callback: CallbackQuery, state: FSMContext, bot: Bot) -> N
         detail="dash:security",
     )
     await _render(state, bot, await _security_view(), _security_keyboard())
+
+
+@router.callback_query(F.data == "dash:security:access")
+async def cb_security_access(
+    callback: CallbackQuery, state: FSMContext, bot: Bot
+) -> None:
+    prepared = await _cb_prepared(callback, state)
+    if prepared is None:
+        return
+    admin, _ = prepared
+    if not await _require_owner_callback(callback, admin):
+        return
+    await callback.answer()
+    rows = await repo.list_admins_with_categories(_conn())
+    await _render(state, bot, _access_text(rows), _access_keyboard())
 
 
 @router.callback_query(F.data == "dash:security:backup")

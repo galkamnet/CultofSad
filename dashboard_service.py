@@ -48,6 +48,8 @@ class DashboardData:
     my_active_tickets: int = 0
     # Карта internal admin_id -> активные тикеты. Заполняется только владельцу.
     admin_ticket_counts: dict[int, int] | None = None
+    # Теги админов, доступных для тикетов (только владелец).
+    on_shift_tags: list[str] = field(default_factory=list)
     own_rest: RestEntry | None = None
     # Для владельца — все записи; для админа — только своя (или пусто).
     rest_records: list[RestEntry] = field(default_factory=list)
@@ -171,5 +173,6 @@ async def get_dashboard_data(user_id: int, context: str) -> DashboardData:
         rest_records=rest_records,
         notes=notes,
         notes_total=notes_total,
+        on_shift_tags=await repo.get_available_admin_tags(conn) if is_owner else [],
         last_activity=await repo.last_admin_activity_at(conn),
     )

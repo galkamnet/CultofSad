@@ -791,7 +791,7 @@ STATS_PERIOD_LABELS = {
 async def _render_administration(callback: CallbackQuery) -> None:
     builder = InlineKeyboardBuilder()
     builder.row(_button("📋 Список администраторов", "owner:admin_list"))
-    builder.row(_button("📊 Статистика администрации", "owner:stats"))
+    builder.row(_button("📊 Статистика команды", "dash:team:0"))
     builder.row(_button("⬅️ В главное меню", "owner:menu"))
     await _edit_callback(callback, "◼ 👥 Администрация\nВыберите действие:", builder.as_markup())
 
@@ -945,6 +945,34 @@ def format_owner_stats_report(summary: list[dict[str, Any]], period: str) -> str
     return "\n".join(lines)
 
 
+TEAM_STATS_REDIRECT = (
+    "📊 Статистика команды\n\n"
+    "Канонический экран: /panel → 📊 Статистика команды.\n"
+    "Откройте /panel и нажмите кнопку."
+)
+
+
+def _team_stats_redirect_keyboard(back_data: str = "owner:admins") -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("⬅️ В Администрацию", back_data))
+    return builder.as_markup()
+
+
+async def _render_team_stats_redirect(callback: CallbackQuery) -> None:
+    await _edit_callback(
+        callback,
+        TEAM_STATS_REDIRECT,
+        _team_stats_redirect_keyboard(),
+    )
+
+
+async def _send_team_stats_redirect(message: Message) -> None:
+    await message.answer(
+        TEAM_STATS_REDIRECT,
+        reply_markup=_team_stats_redirect_keyboard(),
+    )
+
+
 def _owner_stats_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
@@ -980,10 +1008,10 @@ async def _render_owner_stats_report(
 
 @router.message(Command("owner_stats"), IsOwnerFilter())
 async def cmd_owner_stats(message: Message, state: FSMContext | None = None) -> None:
-    """📊 /owner_stats — сводная статистика команды по выбранному периоду."""
+    """📊 /owner_stats — перенаправление на канонический экран команды."""
     if state is not None:
         await state.clear()
-    await _render_owner_stats_menu(message)
+    await _send_team_stats_redirect(message)
 
 
 @router.message(Command("team_norm"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
@@ -1021,11 +1049,7 @@ async def owner_stats_period_callback(
     if not await repo.try_mark_callback_processed(conn, callback.id):
         await _answer_callback(callback, "Уже обрабатывается…")
         return
-    try:
-        await _render_owner_stats_report(callback, conn, period)
-    except Exception:
-        logger.exception("Ошибка сводной статистики команды, period=%s", period)
-        await _answer_callback(callback, "Не удалось получить статистику.", show_alert=True)
+    await _render_team_stats_redirect(callback)
 
 
 async def _bind_default_categories(conn: Any, admin: Any, role: str) -> None:
@@ -1195,10 +1219,7 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
             await state.update_data(stats_period=period)
             await _render_admin_stats(callback, conn, admin_id, period)
         elif action == "stats" or action == "stats_period":
-            period = parts[2] if len(parts) > 2 and parts[2] in STATS_PERIOD_LABELS else "all_time"
-            await state.set_state(OwnerStatsMenu.menu)
-            await state.update_data(stats_period=period)
-            await _render_stats_menu(callback, conn, period)
+            await _render_team_stats_redirect(callback)
         elif action == "admin":
             admin_id = _part_int(parts, 2)
             if admin_id is None:
@@ -3204,7 +3225,7 @@ def owner_panel_keyboard(*, has_active_ticket: bool = False) -> InlineKeyboardMa
 
     # Row 2: Статистика и Управление админами (только для owner)
     builder.row(
-        InlineKeyboardButton(text="📊 Статистика", callback_data="owner:stats")
+        InlineKeyboardButton(text="📊 Статистика команды", callback_data="dash:team:0")
     )
     builder.row(
         InlineKeyboardButton(text="👥 Админы", callback_data="owner:admin_list")
