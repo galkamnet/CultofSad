@@ -22,6 +22,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import repositories as repo
 from config import settings
 from database import get_conn
+from admin_keyboards import admin_panel_keyboard, admin_shift_button
 from keyboards import dynamic_welcome_keyboard
 from middleware import IsAdminCommandAllowed
 from models import format_display_tag, is_valid_display_tag
@@ -229,6 +230,7 @@ async def _main_keyboard_dynamic(conn: Any) -> InlineKeyboardMarkup:
     if failed > 0:
         builder.row(_button(f"⚠️ Не доставлено ({failed})", "rest:failed:0"))
     builder.row(_button("👥 Администрация", "owner:admins"))
+    builder.row(_button("⚙️ Администрация", "adm:panel"))
     builder.row(_button("🎭 Роли и права", "owner:roles"))
     builder.row(_button("🏷 Теги", "owner:tags"))
     builder.row(_button("📂 Категории", "owner:cats"))
@@ -916,9 +918,14 @@ def format_owner_stats_report(summary: list[dict[str, Any]], period: str) -> str
     if period not in OWNER_STATS_PERIOD_LABELS:
         period = "all_time"
     total_messages = _sum_owner_stat(summary, "messages_count")
-    # В существующей сводке нет отдельного счётчика закрытых тикетов;
-    # tickets_taken — единственный тикетный показатель за период.
-    total_tickets = _sum_owner_stat(summary, "tickets_taken")
+    total_taken = _sum_owner_stat(summary, "tickets_taken")
+    total_closed = _sum_owner_stat(summary, "tickets_closed")
+    avg_values = [
+        float(item["avg_first_response"])
+        for item in summary
+        if item.get("avg_first_response") is not None
+    ]
+    avg_text = f"{sum(avg_values) / len(avg_values):.1f} мин" if avg_values else "—"
     top = _top_owner_stats(summary, OWNER_STATS_TOP_LIMIT)
     top_text = ", ".join(
         f"{_format_owner_handle(item.get('display_tag'))} "
@@ -929,10 +936,10 @@ def format_owner_stats_report(summary: list[dict[str, Any]], period: str) -> str
         f"📊 Статистика команды за {OWNER_STATS_PERIOD_WORDS.get(period, period)}",
         f"👥 Активных админов: {len(summary)}",
         f"📨 Всего сообщений: {total_messages}",
-        f"🎫 Закрыто тикетов: {total_tickets}",
-        # В существующей статистике не отслеживается время первого ответа,
-        # поэтому по требованию не добавляем новые расчёты — показываем «—».
-        "⏱️ Ср. время ответа: — мин",
+        f"🎫 Взято тикетов: {total_taken}",
+        f"🎫 Закрыто тикетов: {total_closed}",
+        # Среднее из средних по админам; для пустой выборки — «—».
+        f"⏱️ Ср. время ответа: {avg_text}",
         f"🔝 Топ-3: {top_text}",
     ]
     return "\n".join(lines)
@@ -3128,9 +3135,19 @@ async def cmd_panel(message: Message) -> None:
     - Админ (admin) — упрощенная панель админа (без статистики и управления отдыхом других).
     - Если админа нет в таблице — доступ запрещен.
     """
+    print(
+        "PANEL HANDLER REACHED",
+        "owner_router",
+        getattr(message.from_user, "id", None),
+        message.chat.type,
+    )
     if message.from_user is None:
         return
     conn = get_conn()
+    # Локальный импорт: handlers._legacy импортирует summons_handlers -> owner_handlers,
+    # поэтому top-level import создаёт циклический импорт.
+    from handlers._legacy import _resolve_admin
+
     admin = await _resolve_admin(conn, message.from_user.id, getattr(message.from_user, "username", None))
     role = str(_field(admin, "role") or "none") if admin else "none"
 
@@ -3164,17 +3181,8 @@ async def cmd_panel(message: Message) -> None:
             f"⚙️ <b>ПАНЕЛЬ АДМИНА</b>\n\n"
             "Выберите раздел ниже:"
         )
-        # Simplified admin keyboard: tickets and refresh only
-        from aiogram.utils.keyboard import InlineKeyboardBuilder
-
-        builder = InlineKeyboardBuilder()
-        builder.row(
-            InlineKeyboardButton(text="📋 Тикеты", callback_data="dash:menu")
-        )
-        builder.row(
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="dash:group:refresh")
-        )
-        markup = builder.as_markup()
+        # Админская панель /panel: тикеты, личный пульт смены, обновление.
+        markup = admin_panel_keyboard()
 
     await message.answer(panel_text, reply_markup=markup, parse_mode="HTML")
 
@@ -3182,6 +3190,9 @@ async def cmd_panel(message: Message) -> None:
 def owner_panel_keyboard(*, has_active_ticket: bool = False) -> InlineKeyboardMarkup:
     """Главная клавиатура панели владельца с расширенными разделами."""
     builder = InlineKeyboardBuilder()
+
+    # Личный пульт доступен любому админу/совладельцу, включая стажера.
+    builder.row(admin_shift_button())
 
     # Row 1: Тикеты и Отдых (всегда)
     builder.row(

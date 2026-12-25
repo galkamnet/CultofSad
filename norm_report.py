@@ -1,8 +1,9 @@
 """Еженедельный отчёт по норме сообщений администраторов.
 
-Надстройка поверх существующей статистики: данные берутся только из
-``repositories.get_all_admins_summary`` (сводная статистика команды за
-период) и ``repositories.get_admin_stats`` (личная неделя). Новые таблицы
+Надстройка поверх строгой нормы: данные берутся из
+``repositories.get_all_admins_norm_summary`` (активные админы, неделя
+Пн-Вс МСК, только сообщения для процента) и
+``repositories.get_admin_norm_count`` (личная неделя). Новые таблицы
 и логика инкремента счётчиков не добавляются.
 
 Отчёт рассылается всем активным owner/co-owner в личные сообщения.
@@ -24,7 +25,6 @@ from database import get_conn
 
 logger = logging.getLogger(__name__)
 
-REPORT_PERIOD = "week"
 NORM_STATE_KEY = "last_norm_report_sent"
 
 # Москва: UTC+3 весь год (перехода на летнее время нет), поэтому fixed offset
@@ -231,6 +231,7 @@ async def run_weekly_norm_report(
     norm: int | None = None,
     week_number: int | None = None,
     force: bool = False,
+    now: datetime | None = None,
 ) -> bool:
     """Готовит и отправляет отчёт по норме.
 
@@ -244,7 +245,7 @@ async def run_weekly_norm_report(
     """
     db_conn = conn if conn is not None else get_conn()
     norm_value = settings.admin_weekly_message_norm if norm is None else _as_int(norm)
-    moment = datetime.now(REPORT_TZ)
+    moment = now or datetime.now(REPORT_TZ)
     week = week_number if week_number is not None else moment.isocalendar().week
     week_key = _iso_week_key(moment)
 
@@ -254,7 +255,7 @@ async def run_weekly_norm_report(
             logger.info("[NORM] report for week %s already sent, skipping", week_key)
             return False
 
-    summary = await repo.get_all_admins_summary(db_conn, REPORT_PERIOD)
+    summary = await repo.get_all_admins_norm_summary(db_conn, now=moment)
     recipients = _owner_recipients(summary)
     if not recipients:
         logger.warning("[NORM] no active owner/co-owner recipients; report skipped")

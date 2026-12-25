@@ -241,9 +241,9 @@ async def cmd_my_norm(message: Message) -> None:
     if admin is None or not _field(admin, "is_active", 1):
         await message.answer("⛔ Access denied")
         return
-    stats = await repo.get_admin_stats(conn, int(_field(admin, "id")), "week")
+    count = await repo.get_admin_norm_count(conn, int(_field(admin, "id")))
     text = build_my_norm(
-        stats,
+        {"messages_count": count},
         _field(admin, "display_tag"),
         settings.admin_weekly_message_norm,
     )
@@ -716,7 +716,7 @@ async def _send_stats_response(message: Message, bot: Bot, *, mode: str) -> None
 
     card_text = _whois_card_text(target, breakdown)
     try:
-        png = await _get_chart_png(conn, _field(target, "id"), "all_time", "actions_count")
+        png = await _get_chart_png(conn, _field(target, "id"), "all_time", "messages_count")
         logger.info("[STATS] chart ready target_admin_id=%s bytes=%s", _field(target, "id"), len(png))
         await bot.send_photo(
             chat_id=message.chat.id,
