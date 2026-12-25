@@ -26,6 +26,7 @@ os.environ.setdefault("ADMIN_GROUP_ID", "-1001234567890")
 import database  # noqa: E402
 import main as main_mod  # noqa: E402
 import owner_handlers as oh  # noqa: E402
+from handlers import owner_dashboard as od  # noqa: E402
 import repositories as repo  # noqa: E402
 from aiogram.enums import ChatType  # noqa: E402
 from aiogram.fsm.context import FSMContext  # noqa: E402
@@ -889,9 +890,9 @@ class TestRestExtras(RestDbTest):
         if admin is not None:
             await repo.set_admin_active(self.conn, int(admin["id"]), False)
         message = FakeMessage()
-        await oh.cmd_panel(message, self.state, None)
+        await od.cmd_panel(message, self.state, None)
         text, kb = message.answers[-1]
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", text)
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", text)
         self.assertIn(("📝 Шаблоны", "dash:hk:list:0"), buttons(kb))
 
     async def test_main_summary_balance(self) -> None:
@@ -906,17 +907,17 @@ class TestRestExtras(RestDbTest):
     async def test_main_panel_failed_button(self) -> None:
         await self.make_record(1003, self.now - 100, attempts=5, error="e")
         message = FakeMessage()
-        await oh.cmd_panel(message, self.state, None)
+        await od.cmd_panel(message, self.state, None)
         text, kb = message.answers[-1]
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", text)
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", text)
         self.assertNotIn("Ошибки доставки", text)
 
     async def test_main_panel_without_failed_button(self) -> None:
         await self.make_record(1003, self.now + 86400, reason="r")
         message = FakeMessage()
-        await oh.cmd_panel(message, self.state, None)
+        await od.cmd_panel(message, self.state, None)
         text, kb = message.answers[-1]
-        self.assertIn("ЦЕНТР УПРАВЛЕНИЯ", text)
+        self.assertIn("ПАНЕЛЬ ВЛАДЕЛЬЦА", text)
         self.assertNotIn("Не доставлено", text)
 
     async def test_list_callback_clears_active_add_flow(self) -> None:

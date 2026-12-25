@@ -780,213 +780,6 @@ async def _render_moderation(callback: CallbackQuery, conn: Any) -> None:
     await _edit_callback(callback, "\n".join(lines), builder.as_markup())
 
 
-STATS_PERIOD_LABELS = {
-    "day": "День",
-    "week": "Неделя",
-    "month": "Месяц",
-    "all_time": "Весь период",
-}
-
-
-async def _render_administration(callback: CallbackQuery) -> None:
-    builder = InlineKeyboardBuilder()
-    builder.row(_button("📋 Список администраторов", "owner:admin_list"))
-    builder.row(_button("📊 Статистика администрации", "owner:stats"))
-    builder.row(_button("⬅️ В главное меню", "owner:menu"))
-    await _edit_callback(callback, "◼ 👥 Администрация\nВыберите действие:", builder.as_markup())
-
-
-async def _render_stats_menu(callback: CallbackQuery, conn: Any, period: str = "all_time") -> None:
-    if period not in STATS_PERIOD_LABELS:
-        period = "all_time"
-    summary = await repo.get_all_admins_summary(conn, period)
-    total_actions = sum(int(item["actions_count"]) for item in summary)
-    total_messages = sum(int(item["messages_count"]) for item in summary)
-    total_taken = sum(int(item["tickets_taken"]) for item in summary)
-    lines = [
-        "◼ 📊 Статистика администрации",
-        f"Период: {STATS_PERIOD_LABELS[period]}",
-        f"🟨 Действий всего: {total_actions}",
-        f"🟧 Сообщений всего: {total_messages}",
-        f"Тикетов взято всего: {total_taken}",
-        "",
-    ]
-    if summary:
-        for item in summary:
-            lines.append(
-                f"• {format_display_tag(item['display_tag'])}: действий {item['actions_count']}, "
-                f"сообщений {item['messages_count']}, тикетов {item['tickets_taken']}"
-            )
-    else:
-        lines.append("Активных администраторов пока нет.")
-
-    builder = InlineKeyboardBuilder()
-    builder.row(
-        *[
-            _button(
-                f"✓ {label}" if value == period else label,
-                f"owner:stats_period:{value}",
-            )
-            for value, label in STATS_PERIOD_LABELS.items()
-        ]
-    )
-    for item in summary:
-        builder.row(
-            _button(
-                f"{format_display_tag(item['display_tag'])} • действий {item['actions_count']}",
-                f"owner:stats_admin:{item['admin_id']}:{period}",
-            )
-        )
-    builder.row(_button("⬅️ В Администрацию", "owner:admins"))
-    await _edit_callback(callback, "\n".join(lines), builder.as_markup())
-
-
-async def _render_admin_stats(
-    callback: CallbackQuery, conn: Any, admin_id: int, period: str = "all_time"
-) -> None:
-    if period not in STATS_PERIOD_LABELS:
-        period = "all_time"
-    admin = await repo.get_admin_by_id(conn, admin_id)
-    if admin is None:
-        await _edit_callback(callback, "Администратор не найден.", _back_keyboard("owner:admin_list"))
-        return
-    stats = await repo.get_admin_stats(conn, admin_id, period)
-    chart = await repo.get_chart_data(conn, admin_id, "actions_count", period)
-    text = (
-        f"◼ Статистика {format_display_tag(_field(admin, 'display_tag'))}\n"
-        f"Период: {STATS_PERIOD_LABELS[period]}\n"
-        f"🟧 Сообщений: {stats['messages_count']}\n"
-        f"🟨 Действий: {stats['actions_count']}\n"
-        f"Тикетов взято: {stats['tickets_taken']}\n"
-        f"Точек графика: {len(chart['labels'])}"
-    )
-    builder = InlineKeyboardBuilder()
-    builder.row(
-        *[
-            _button(
-                f"✓ {label}" if value == period else label,
-                f"owner:stats_admin:{admin_id}:{value}",
-            )
-            for value, label in STATS_PERIOD_LABELS.items()
-        ]
-    )
-    builder.row(_button("📊 Статистика администрации", f"owner:stats_period:{period}"))
-    builder.row(_button("⬅️ К администратору", f"owner:admin:{admin_id}"))
-    await _edit_callback(callback, text, builder.as_markup())
-
-
-OWNER_STATS_PERIOD_LABELS = {
-    "week": "📅 Неделя",
-    "month": "🗓️ Месяц",
-    "all_time": "♾️ Все время",
-}
-OWNER_STATS_PERIOD_WORDS = {
-    "week": "неделю",
-    "month": "месяц",
-    "all_time": "всё время",
-}
-OWNER_STATS_CALLBACK_PREFIX = "owner_stats_period:"
-OWNER_STATS_TOP_LIMIT = 3
-
-
-def _format_owner_handle(tag: object) -> str:
-    """Форматирует тег админа как @handle без ведущих '#' или '@'."""
-    value = str(tag or "").strip()
-    value = value.lstrip("#").lstrip("@")
-    return f"@{value}" if value else "@"
-
-
-def _sum_owner_stat(summary: list[dict[str, Any]], key: str) -> int:
-    return sum(int(item.get(key) or 0) for item in summary)
-
-
-def _top_owner_stats(summary: list[dict[str, Any]], limit: int = 3) -> list[dict[str, Any]]:
-    """Топ по сообщениям; действия — tie-breaker, id — стабильный порядок."""
-    return sorted(
-        summary,
-        key=lambda item: (
-            int(item.get("messages_count") or 0),
-            int(item.get("actions_count") or 0),
-            int(item.get("admin_id") or 0),
-        ),
-        reverse=True,
-    )[:limit]
-
-
-def format_owner_stats_report(summary: list[dict[str, Any]], period: str) -> str:
-    """Собирает текст сводки из уже посчитанной сводки репозитория."""
-    if period not in OWNER_STATS_PERIOD_LABELS:
-        period = "all_time"
-    total_messages = _sum_owner_stat(summary, "messages_count")
-    total_taken = _sum_owner_stat(summary, "tickets_taken")
-    total_closed = _sum_owner_stat(summary, "tickets_closed")
-    avg_values = [
-        float(item["avg_first_response"])
-        for item in summary
-        if item.get("avg_first_response") is not None
-    ]
-    avg_text = f"{sum(avg_values) / len(avg_values):.1f} мин" if avg_values else "—"
-    top = _top_owner_stats(summary, OWNER_STATS_TOP_LIMIT)
-    top_text = ", ".join(
-        f"{_format_owner_handle(item.get('display_tag'))} "
-        f"({int(item.get('messages_count') or 0)})"
-        for item in top
-    ) or "—"
-    lines = [
-        f"📊 Статистика команды за {OWNER_STATS_PERIOD_WORDS.get(period, period)}",
-        f"👥 Активных админов: {len(summary)}",
-        f"📨 Всего сообщений: {total_messages}",
-        f"🎫 Взято тикетов: {total_taken}",
-        f"🎫 Закрыто тикетов: {total_closed}",
-        # Среднее из средних по админам; для пустой выборки — «—».
-        f"⏱️ Ср. время ответа: {avg_text}",
-        f"🔝 Топ-3: {top_text}",
-    ]
-    return "\n".join(lines)
-
-
-def _owner_stats_keyboard() -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    builder.row(
-        *[
-            _button(label, f"{OWNER_STATS_CALLBACK_PREFIX}{value}")
-            for value, label in OWNER_STATS_PERIOD_LABELS.items()
-        ]
-    )
-    builder.row(_button("⬅️ В Администрацию", "owner:admins"))
-    return builder.as_markup()
-
-
-async def _render_owner_stats_menu(message: Message) -> None:
-    await message.answer(
-        "📊 Статистика команды\nВыберите период:",
-        reply_markup=_owner_stats_keyboard(),
-    )
-
-
-async def _render_owner_stats_report(
-    callback: CallbackQuery, conn: Any, period: str
-) -> None:
-    if period not in OWNER_STATS_PERIOD_LABELS:
-        period = "all_time"
-    # Единственный источник данных: существующий метод за выбранный период.
-    summary = await repo.get_all_admins_summary(conn, period)
-    await _edit_callback(
-        callback,
-        format_owner_stats_report(summary, period),
-        _owner_stats_keyboard(),
-    )
-
-
-@router.message(Command("owner_stats"), IsOwnerFilter())
-async def cmd_owner_stats(message: Message, state: FSMContext | None = None) -> None:
-    """📊 /owner_stats — сводная статистика команды по выбранному периоду."""
-    if state is not None:
-        await state.clear()
-    await _render_owner_stats_menu(message)
-
-
-@router.message(Command("team_norm"), F.chat.type == ChatType.PRIVATE, IsOwnerFilter())
 async def cmd_team_norm(message: Message, bot: Bot) -> None:
     """📊 /team_norm — ручной вызов отчёта по недельной норме (всем owner/co-owner)."""
     try:
@@ -999,33 +792,6 @@ async def cmd_team_norm(message: Message, bot: Bot) -> None:
         await message.answer(
             "Не удалось отправить отчёт: нет активных владельцев/совладельцев."
         )
-
-
-@router.callback_query(F.data.startswith(OWNER_STATS_CALLBACK_PREFIX), IsOwnerFilter())
-async def owner_stats_period_callback(
-    callback: CallbackQuery, state: FSMContext | None = None
-) -> None:
-    if state is not None:
-        await state.clear()
-    if callback.from_user is None or callback.data is None:
-        return
-    period = callback.data.removeprefix(OWNER_STATS_CALLBACK_PREFIX)
-    if period not in OWNER_STATS_PERIOD_LABELS:
-        await _answer_callback(callback, "Неизвестный период.", show_alert=True)
-        return
-    try:
-        conn = get_conn()
-    except RuntimeError:
-        await _answer_callback(callback, "⛔ База данных недоступна", show_alert=True)
-        return
-    if not await repo.try_mark_callback_processed(conn, callback.id):
-        await _answer_callback(callback, "Уже обрабатывается…")
-        return
-    try:
-        await _render_owner_stats_report(callback, conn, period)
-    except Exception:
-        logger.exception("Ошибка сводной статистики команды, period=%s", period)
-        await _answer_callback(callback, "Не удалось получить статистику.", show_alert=True)
 
 
 async def _bind_default_categories(conn: Any, admin: Any, role: str) -> None:
@@ -1185,20 +951,6 @@ async def owner_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 "Доступы к категориям:\nВыберите администратора, чтобы включить или выключить категории.",
                 builder.as_markup(),
             )
-        elif action == "stats_admin" or action == "stats_admin_period":
-            admin_id = _part_int(parts, 2)
-            period = parts[3] if len(parts) > 3 and parts[3] in STATS_PERIOD_LABELS else "all_time"
-            if admin_id is None:
-                await _answer_callback(callback, "Некорректный ID.", show_alert=True)
-                return
-            await state.set_state(OwnerStatsMenu.menu)
-            await state.update_data(stats_period=period)
-            await _render_admin_stats(callback, conn, admin_id, period)
-        elif action == "stats" or action == "stats_period":
-            period = parts[2] if len(parts) > 2 and parts[2] in STATS_PERIOD_LABELS else "all_time"
-            await state.set_state(OwnerStatsMenu.menu)
-            await state.update_data(stats_period=period)
-            await _render_stats_menu(callback, conn, period)
         elif action == "admin":
             admin_id = _part_int(parts, 2)
             if admin_id is None:
@@ -3204,7 +2956,7 @@ def owner_panel_keyboard(*, has_active_ticket: bool = False) -> InlineKeyboardMa
 
     # Row 2: Статистика и Управление админами (только для owner)
     builder.row(
-        InlineKeyboardButton(text="📊 Статистика", callback_data="owner:stats")
+        InlineKeyboardButton(text="📊 Статистика", callback_data="dash:team:0")
     )
     builder.row(
         InlineKeyboardButton(text="👥 Админы", callback_data="owner:admin_list")

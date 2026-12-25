@@ -31,9 +31,11 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import repositories as repo
+import security
 from config import OWNER_TIMEZONE, settings
 from dashboard_service import DashboardData, get_dashboard_data
 from database import get_conn
+from handlers.owner_dashboard import _PANELS
 
 logger = logging.getLogger("group_dashboard")
 router = Router(name="group_dashboard")
@@ -117,8 +119,8 @@ def _rest_summary(data: DashboardData) -> str:
     if data.is_owner:
         records = data.rest_records
         if not records:
-            return "🟡 Отдыхают: 0"
-        lines = [f"🟡 Отдыхают: {len(records)}"]
+            return "📋 Реестр отдыха: 0"
+        lines = [f"📋 Реестр отдыха: {len(records)}"]
         for entry in records[:REST_PREVIEW_LIMIT]:
             lines.append(_rest_line(entry))
         if len(records) > REST_PREVIEW_LIMIT:
@@ -140,7 +142,7 @@ def render_group_dashboard(data: DashboardData) -> tuple[str, InlineKeyboardMark
     if data.is_owner:
         text = "\n".join(
             [
-                "👑 <b>ДАШБОРД ВЛАДЕЛЬЦА</b>",
+                "👑 ЦЕНТР · <b>ДАШБОРД ВЛАДЕЛЬЦА</b>",
                 "",
                 f"👤 {_display(data)} | {_status(data)}",
                 "🤖 Бот: " + ("⏸ Пауза (тех. работы)" if _bot_paused() else "🟢 Активен"),
@@ -203,6 +205,10 @@ def _owner_keyboard(data: DashboardData) -> InlineKeyboardMarkup:
         _button("🔄 Обновить", "dash:group:refresh"),
     )
     builder.row(_button("📊 Статистика", "dash:group:stats"))
+    builder.row(
+        _button("🔒 Безопасность", "dash:security"),
+        _button("🚨 SOS / Стоп", "owner:sos_stop"),
+    )
     return builder.as_markup()
 
 
@@ -212,6 +218,7 @@ def _admin_keyboard(data: DashboardData) -> InlineKeyboardMarkup:
         _button("✍️ Взять тикет", "dash:admin:take"),
         _button(_dnd_label(data), _dnd_callback(data)),
     )
+    builder.row(_button("📊 Статистика", "ap:stats:all_time:actions_count"))
     builder.row(_button("🔄 Обновить", "dash:group:refresh"))
     return builder.as_markup()
 
@@ -253,6 +260,14 @@ async def cmd_dashboard(message: Message, state: FSMContext) -> None:
 
     text, keyboard = render_group_dashboard(data)
     await _show_or_edit(message, state, text, keyboard)
+    # Replies to the group dashboard must open the same flow as /panel in DMs.
+    panel_data = await state.get_data()
+    if panel_data.get("panel_chat_id") == int(message.chat.id) and panel_data.get(
+        "panel_message_id"
+    ):
+        _PANELS[(int(message.chat.id), int(admin["tg_user_id"]))] = int(
+            panel_data["panel_message_id"]
+        )
 
 
 async def _show_or_edit(
@@ -314,6 +329,28 @@ async def _edit_callback(
         await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
     except TelegramAPIError:
         logger.warning("Не удалось обновить панель callback=%s", callback.id)
+
+
+@router.callback_query(F.data == "dash:security")
+async def cb_group_security(callback: CallbackQuery) -> None:
+    """Управление безопасностью — только в ЛС через /panel; в группе — отказ."""
+    if callback.message is None or callback.message.chat.id != GROUP_ID:
+        return
+    admin = await repo.get_admin_by_tg_id(get_conn(), callback.from_user.id)
+    if (
+        admin is not None
+        and str(admin["role"]) == "owner"
+        and bool(admin["is_active"])
+    ):
+        await callback.answer("Управление доступно в ЛС: /panel", show_alert=True)
+        return
+    security.log_security_event(
+        "security:deny",
+        False,
+        user_id=int(callback.from_user.id),
+        detail="dash:security",
+    )
+    await callback.answer("⛔ Управление доступно только в ЛС (/panel).", show_alert=True)
 
 
 @router.callback_query(F.data == "dash:group:refresh")

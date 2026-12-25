@@ -13,7 +13,12 @@ from aiogram.enums import ChatType
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.base import Filter as BaseFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 import repositories as repo
 from feedback_trigger import schedule_feedback_request
@@ -23,6 +28,7 @@ from admin_keyboards import (
     STATS_METRIC_LABELS,
     STATS_PERIOD_LABELS,
     admin_main_keyboard,
+    admin_stats_keyboard,
     back_keyboard,
     confirm_close_keyboard,
     profile_keyboard,
@@ -106,13 +112,6 @@ def parse_who_are_you(message: Any) -> tuple[bool, str | None]:
         rest = cleaned[len(trigger):].strip()
         return True, (rest.split()[0] if rest else None)
     return False, None
-
-
-class WhoAmIFilter(BaseFilter):
-    """Матчит только точную фразу «кто я»."""
-
-    async def __call__(self, message: Message) -> bool:
-        return parse_who_am_i(message)
 
 
 class WhoAreYouFilter(BaseFilter):
@@ -388,6 +387,66 @@ async def _render_ticket_detail(callback: CallbackQuery, conn: Any, admin: Any, 
     )
 
 
+async def build_admin_stats_view(
+    conn: Any, admin_id: int, period: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Общая логика экрана личной статистики: текст + периоди.
+
+    Используется и callback'ом ``ap:stats``, и /panel в ЛС, чтобы у админа
+    не было двух разных реализаций нормы и метрик.
+    """
+    if period not in STATS_PERIOD_LABELS:
+        period = "all_time"
+    stats = await repo.get_admin_stats(conn, admin_id, period)
+    norm = int(settings.admin_weekly_message_norm)
+    norm_messages = await repo.get_admin_norm_count(conn, admin_id)
+    norm_emoji = "🟢" if norm_messages >= norm else "🔴"
+
+    avg = stats["avg_first_response"]
+    if avg is None:
+        avg_text = "—"
+    else:
+        avg_text = f"{int(avg)} мин" if avg >= 1 else f"{avg:.1f} мин"
+    rating = stats["feedback_rating"]
+    rating_text = "—" if rating is None else f"{rating:.1f}"
+
+    text = (
+        "📊 <b>Моя статистика</b>\n"
+        f"Период: <b>{STATS_PERIOD_LABELS.get(period, period)}</b>\n\n"
+        f"📈 <b>Объем:</b> сообщений {stats['messages_count']} | "
+        f"взятые тикеты {stats['tickets_taken']}\n"
+        f"⭐ <b>Качество:</b> закрыто {stats['tickets_closed']} | "
+        f"ср. время {avg_text} | рейтинг {rating_text}\n\n"
+        f"🎯 <b>Норма:</b> {norm_messages}/{norm} {norm_emoji}"
+    )
+    return text, admin_stats_keyboard(period)
+
+
+async def send_admin_stats(
+    message: Message, admin_id: int, period: str = "all_time"
+) -> Message:
+    """Отправить личную статистику админа в ЛС (для /panel)."""
+    conn = get_conn()
+    text, keyboard = await build_admin_stats_view(conn, admin_id, period)
+    return await message.answer(text, reply_markup=keyboard)
+
+
+async def _send_admin_stats_text(
+    callback: CallbackQuery,
+    conn: Any,
+    admin_id: int,
+    period: str,
+    metric: str = "actions_count",
+) -> None:
+    """Текстовая личная статистика админа: объём, качество, норма."""
+    if period not in STATS_PERIOD_LABELS:
+        period = "all_time"
+    if metric not in STATS_METRIC_LABELS:
+        metric = "actions_count"
+    text, keyboard = await build_admin_stats_view(conn, admin_id, period)
+    await _edit_callback(callback, text, keyboard)
+
+
 async def _send_stats_photo(
     callback: CallbackQuery,
     bot: Bot,
@@ -552,7 +611,9 @@ async def admin_panel_callback(callback: CallbackQuery, state: FSMContext, bot: 
         elif action == "stats":
             period = parts[2] if len(parts) > 2 and parts[2] in STATS_PERIOD_LABELS else "all_time"
             metric = parts[3] if len(parts) > 3 and parts[3] in STATS_METRIC_LABELS else "actions_count"
-            await _send_stats_photo(callback, bot, conn, _field(admin, "id"), period, metric)
+            await _send_admin_stats_text(
+                callback, conn, _field(admin, "id"), period, metric
+            )
         elif action == "profile":
             categories = await repo.list_categories(conn, include_inactive=True)
             selected = set(await repo.get_admin_category_ids(conn, _field(admin, "id")))
@@ -738,12 +799,6 @@ async def _send_stats_response(message: Message, bot: Bot, *, mode: str) -> None
             await message.answer(card_text[:4096])
         except Exception:
             logger.exception("[STATS] fallback text also failed actor_id=%s", message.from_user.id)
-
-
-@router.message(WhoAmIFilter(), IsAdminCommandAllowed())
-async def who_am_i_handler(message: Message, bot: Bot) -> None:
-    """«кто я» — карточка и статистика самого пользователя."""
-    await _send_stats_response(message, bot, mode="self")
 
 
 @router.message(WhoAreYouFilter(), IsAdminCommandAllowed())

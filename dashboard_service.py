@@ -118,7 +118,9 @@ async def get_dashboard_data(user_id: int, context: str) -> DashboardData:
         )
 
     is_owner = _is_owner(admin)
-    is_admin = _is_admin(admin)
+    # Владелец — тоже полноправная администрация: /dashboard и
+    # группы должны показывать его дашборд, а не отказывать.
+    is_admin = _is_admin(admin) or is_owner
     admin_internal_id = int(_field(admin, "id", 0) or 0)
 
     active_admins = await repo.count_active_admins(conn)

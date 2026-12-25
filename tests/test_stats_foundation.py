@@ -293,7 +293,7 @@ class StatsFoundationTest(unittest.IsolatedAsyncioTestCase):
         message = SimpleNamespace(
             from_user=SimpleNamespace(id=admin["tg_user_id"], username="whoami"),
             chat=SimpleNamespace(id=111),
-            text="кто я",
+            text="кто ты #WhoAmI",
             answer=AsyncMock(),
             reply=AsyncMock(),
         )
@@ -302,7 +302,7 @@ class StatsFoundationTest(unittest.IsolatedAsyncioTestCase):
             "admin_handlers._get_chart_png",
             new=AsyncMock(return_value=b"PNG"),
         ) as chart:
-            await admin_handlers.who_am_i_handler(message, bot)
+            await admin_handlers.who_are_you_handler(message, bot)
 
         chart.assert_awaited_once()
         call = chart.await_args

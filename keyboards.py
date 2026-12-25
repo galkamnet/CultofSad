@@ -23,7 +23,6 @@ MENU_BACK_CALLBACK = "menu:back"
 # Кнопки админа ведут на существующие callback'и панели (без дублирования логики).
 MENU_ADMIN_PANEL_CALLBACK = "dash:menu"
 MENU_REST_CALLBACK = "rest:add"
-MENU_OWNER_STATS_CALLBACK = "menu:owner_stats"
 
 
 def dynamic_welcome_keyboard(
@@ -108,7 +107,7 @@ def dynamic_welcome_keyboard(
         )
         builder.row(
             InlineKeyboardButton(
-                text="📊 Статистика", callback_data=MENU_OWNER_STATS_CALLBACK
+                text="📊 Статистика", callback_data="dash:team:0"
             )
         )
     return builder.as_markup()

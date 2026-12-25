@@ -720,9 +720,6 @@ async def list_admins_with_categories(conn: aiosqlite.Connection) -> list[Any]:
                     a.id,
                     a.tg_user_id,
                     a.display_tag,
-                    a.admin_tag,
-                    a.is_on_shift,
-                    a.shift_end_time,
                     a.role,
                     a.is_on_vacation,
                     a.is_active,
@@ -737,7 +734,7 @@ async def list_admins_with_categories(conn: aiosqlite.Connection) -> list[Any]:
                 FROM admins AS a
         LEFT JOIN admin_categories AS ac ON ac.admin_id = a.id
         LEFT JOIN categories AS c ON c.id = ac.category_id
-        GROUP BY a.id, a.tg_user_id, a.display_tag, a.admin_tag, a.is_on_shift, a.shift_end_time, a.role, a.is_on_vacation, a.is_active, a.is_trainee, a.telegram_username, a.inactive_count, a.dnd_until, a.is_dnd_active, a.created_at
+        GROUP BY a.id, a.tg_user_id, a.display_tag, a.role, a.is_on_vacation, a.is_active, a.is_trainee, a.telegram_username, a.inactive_count, a.dnd_until, a.is_dnd_active, a.created_at
         ORDER BY a.id ASC
         """,
     )

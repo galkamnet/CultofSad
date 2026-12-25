@@ -43,6 +43,7 @@ from norm_report import (  # noqa: E402
     build_my_norm,
     build_norm_report,
     bucket_for_percent,
+    check_norm_notifications,
     progress_bar,
     progress_percent,
     run_weekly_norm_report,
@@ -139,8 +140,9 @@ class TestNormMath(unittest.TestCase):
     def test_bucket_boundaries(self) -> None:
         self.assertEqual(bucket_for_percent(0), "red")
         self.assertEqual(bucket_for_percent(79), "red")
-        self.assertEqual(bucket_for_percent(80), "yellow")
-        self.assertEqual(bucket_for_percent(100), "yellow")
+        self.assertEqual(bucket_for_percent(80), "red")
+        self.assertEqual(bucket_for_percent(99), "red")
+        self.assertEqual(bucket_for_percent(100), "green")
         self.assertEqual(bucket_for_percent(101), "green")
 
     def test_progress_bar(self) -> None:
@@ -163,13 +165,17 @@ class TestReportFormat(unittest.TestCase):
         self.assertIn(
             "🟢 Выполнили норму: @Alpha — 245 (122%) | 3 тикета", text
         )
-        self.assertIn("🟡 В процессе: @Beta — 175 (87%) | 0 тикетов", text)
-        self.assertIn("🔴 Отстают: @Mrak — 90 (45%) | 0 тикетов", text)
+        self.assertIn("🔴 Отстают: @Beta — 175 (87%) | 0 тикетов", text)
+        self.assertIn(
+            "🔴 Отстают: @Beta — 175 (87%) | 0 тикетов; "
+            "@Mrak — 90 (45%) | 0 тикетов",
+            text,
+        )
         self.assertIn(
             "ℹ️ Владелец, примите решение о мерах воздействия самостоятельно.", text
         )
-        self.assertLess(text.index("🟢"), text.index("🟡"))
-        self.assertLess(text.index("🟡"), text.index("🔴"))
+        self.assertLess(text.index("🟢"), text.index("🔴"))
+        self.assertNotIn("🟡", text)
 
     def test_group_header_followed_by_all_members(self) -> None:
         summary = make_summary() + [
@@ -233,11 +239,12 @@ class TestReportFormat(unittest.TestCase):
         self.assertIn("Осталось: 110 сообщений", text)
         self.assertIn("🔴 Отстают", text)
 
-    def test_my_norm_yellow(self) -> None:
+    def test_my_norm_red(self) -> None:
         text = build_my_norm({"messages_count": 175}, "Alpha", 200, week_number=7)
         self.assertIn("87%", text)
         self.assertIn("Осталось: 25 сообщений", text)
-        self.assertIn("🟡 В процессе", text)
+        self.assertIn("🔴 Отстают", text)
+        self.assertNotIn("🟡", text)
 
     def test_my_norm_over_norm(self) -> None:
         text = build_my_norm({"messages_count": 250}, "Alpha", 200, week_number=7)
@@ -253,6 +260,9 @@ class TestReportFormat(unittest.TestCase):
 
 class NormDbTestBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        # database.init_db() reuses one global connection; close any leaked one
+        # so each test gets its own temp database.
+        await database.close_db()
         self.tmpdir = tempfile.mkdtemp(prefix="cult_norm_")
         self.db_path = Path(self.tmpdir) / "data" / "bot.db"
         self.conn = await database.init_db(self.db_path)
@@ -334,15 +344,13 @@ class TestAutoReport(NormDbTestBase):
         week = datetime.now(norm_report.REPORT_TZ).isocalendar().week
         self.assertIn(f"(Неделя {week})", text)
         self.assertIn("🟢 Выполнили норму: @Alpha — 245 (122%) | 3 тикета", text)
-        self.assertIn("🟡 В процессе: @Beta — 175 (87%) | 0 тикетов", text)
         self.assertIn(
-            "🔴 Отстают: @Mrak — 90 (45%) | 0 тикетов; "
-            "@Владелец — 0 (0%) | 0 тикетов; "
-            "@Delta — 0 (0%) | 0 тикетов",
+            "🔴 Отстают: @Beta — 175 (87%) | 0 тикетов; @Mrak — 90 (45%) | 0 тикетов; "
+            "@Владелец — 0 (0%) | 0 тикетов; @Delta — 0 (0%) | 0 тикетов",
             text,
         )
-        self.assertLess(text.index("🟢"), text.index("🟡"))
-        self.assertLess(text.index("🟡"), text.index("🔴"))
+        self.assertLess(text.index("🟢"), text.index("🔴"))
+        self.assertNotIn("🟡", text)
 
         expected_flag = norm_report._iso_week_key(
             datetime.now(norm_report.REPORT_TZ)
@@ -434,56 +442,6 @@ class TestHandlers(NormDbTestBase):
 
 
 class TestDispatcherIntegration(NormDbTestBase):
-    async def test_old_owner_stats_is_unchanged(self) -> None:
-        await self.add_admin(211, "Alpha", 5)
-        session = RecordingSession()
-        bot = Bot(token="123456789:test-token-for-imports", session=session)
-        dispatcher = main.build_dispatcher()
-        owner = User(id=111, is_bot=False, first_name="Owner")
-
-        await dispatcher.feed_update(
-            bot,
-            Update(
-                update_id=1,
-                message=Message(
-                    message_id=1,
-                    date=datetime.now(),
-                    chat=Chat(id=111, type="private"),
-                    from_user=owner,
-                    text="/owner_stats",
-                ),
-            ),
-        )
-        self.assertEqual(len(session.sent), 1)
-        menu = session.sent[0]
-        self.assertIn("Выберите период", menu.text)
-
-        menu_message = Message(
-            message_id=2,
-            date=datetime.now(),
-            chat=Chat(id=111, type="private"),
-            from_user=owner,
-            text=menu.text,
-            reply_markup=menu.reply_markup,
-        )
-        await dispatcher.feed_update(
-            bot,
-            Update(
-                update_id=2,
-                callback_query=CallbackQuery(
-                    id="cb-old-stats",
-                    from_user=owner,
-                    chat_instance="111",
-                    data="owner_stats_period:week",
-                    message=menu_message,
-                ),
-            ),
-        )
-        self.assertTrue(session.edited)
-        report = session.edited[-1].text  # type: ignore[attr-defined]
-        self.assertIn("📊 Статистика команды за неделю", report)
-        self.assertNotIn("Еженедельный отчет по нормам", report)
-
     async def test_team_norm_requires_owner_role(self) -> None:
         owner_filter = owner_handlers.IsOwnerFilter()
         self.assertFalse(
@@ -494,25 +452,23 @@ class TestDispatcherIntegration(NormDbTestBase):
         )
 
 
-class TestScheduling(unittest.TestCase):
-    def test_next_run_is_upcoming_sunday_2000(self) -> None:
-        # 2026-12-07 — понедельник.
-        now = datetime(2026, 12, 7, 12, 0, tzinfo=main.REPORT_TZ)
-        nxt = main.next_weekly_report_run(now)
-        self.assertEqual((nxt.weekday(), nxt.hour, nxt.minute), (6, 20, 0))
-        self.assertEqual(nxt.date(), datetime(2026, 12, 13).date())
+class TestNormNotifications(NormDbTestBase):
+    async def test_notifies_once_per_week_and_skips_below_norm(self) -> None:
+        await self.add_admin(211, "Alpha", 245, tickets=3)
+        await self.add_admin(225, "Beta", 90)
 
-    def test_sunday_before_2000_runs_today(self) -> None:
-        now = datetime(2026, 12, 13, 19, 0, tzinfo=main.REPORT_TZ)
-        nxt = main.next_weekly_report_run(now)
-        self.assertEqual((nxt.weekday(), nxt.hour), (6, 20))
-        self.assertEqual(nxt.date(), datetime(2026, 12, 13).date())
+        session = RecordingSession()
+        bot = Bot(token="123456789:test-token-for-imports", session=session)
+        sent = await check_norm_notifications(bot, conn=self.conn, norm=200)
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(session.sent), 1)
+        self.assertIn("✅ Норма выполнена (245/200)", session.sent[0].text)
+        self.assertIn("Можешь завершить смену или продолжить.", session.sent[0].text)
 
-    def test_sunday_after_2000_waits_a_week(self) -> None:
-        now = datetime(2026, 12, 13, 20, 0, tzinfo=main.REPORT_TZ)
-        nxt = main.next_weekly_report_run(now)
-        self.assertEqual(nxt.date(), datetime(2026, 12, 20).date())
-        self.assertEqual((nxt.hour, nxt.minute), (20, 0))
+        # Повтор в ту же неделю не шлёт второе уведомление.
+        sent_again = await check_norm_notifications(bot, conn=self.conn, norm=200)
+        self.assertEqual(sent_again, 0)
+        self.assertEqual(len(session.sent), 1)
 
 
 if __name__ == "__main__":

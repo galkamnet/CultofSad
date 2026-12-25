@@ -77,7 +77,6 @@ GROUP_COMMANDS = frozenset(
         "list",
         "meeting",
         "meeting_end",
-        "owner_stats",
         "pin",
         "search",
         "train",
@@ -120,7 +119,7 @@ HELP_TEXT = (
     "• /meeting_end — завершить совещание и отправить выжимки отсутствующим\n"
     "• /search — поиск по тикетам\n"
     "• /dnd 1h|30m|2h, /dnd_off — режим «Не беспокоить» и выключение\n"
-    "• /owner_stats — сводка команды (owner/co_owner)\n"
+
     "• /train, /grad — назначить/снять стажёра (owner/co_owner)\n"
     "• /pin, /unpin — закрепление сообщения (нужен Reply, owner/co_owner)\n"
     "• /dashboard — панель администратора (Reply-ввод в группе)\n\n"

@@ -494,9 +494,10 @@ class TestModerationCommandIsolation(unittest.IsolatedAsyncioTestCase):
                 for m in session.calls  # type: ignore[attr-defined]
                 if type(m).__name__ == "SendMessage"
             ]
-            self.assertTrue(
-                any("только в личных сообщениях" in t for t in group_texts), group_texts
-            )
+            # В группах /warn обслуживает moderation_commands_router;
+            # fallback-молчит, чтобы не дублировать ответ. Признак изоляции —
+            # отсутствие прямого ответа и отсутствие варна.
+            self.assertEqual(group_texts, [], group_texts)
 
             await dispatcher.feed_update(
                 bot,

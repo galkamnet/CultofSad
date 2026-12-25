@@ -24,6 +24,7 @@ from handlers.moderation_commands import (
     router as moderation_commands_router,
 )
 from handlers.natural_moderation import router as natural_moderation_router
+from moderation_handlers import router as moderation_router
 from handlers.group_dashboard import router as group_dashboard_router
 from handlers.owner_dashboard import router as dashboard_router
 from handlers.weekly_report import router as weekly_report_router
@@ -53,7 +54,7 @@ from inactive_tickets import router as inactive_router
 from schedule_handlers import router as schedule_router
 from resources_handlers import router as resources_router
 from priority import priority_escalation_task
-from norm_report import run_weekly_norm_report
+from norm_report import norm_notification_task
 from owner_handlers import router as owner_router
 from pin_handlers import router as pin_router
 from rp_handlers import router as rp_router
@@ -103,6 +104,7 @@ def build_dispatcher() -> Dispatcher:
     """Собирает диспетчер с роутерами бота."""
     dispatcher = Dispatcher(storage=MemoryStorage())
     routers = (
+        moderation_router,
         moderation_commands_router,
         lock_chat_router,
         dashboard_router,
@@ -295,22 +297,7 @@ async def rest_registry_task(bot: Bot) -> None:
         await asyncio.sleep(60)
 
 
-async def weekly_norm_task(bot: Bot) -> None:
-    """Раз в воскресенье в 20:00 (Москва) отправляет отчёт по норме.
 
-    Задача живёт до остановки бота: любая ошибка внутри отчёта не должна
-    убивать цикл, следующий запуск — на следующей неделе.
-    """
-    while True:
-        now = datetime.now(REPORT_TZ)
-        target = next_weekly_report_run(now)
-        try:
-            await asyncio.sleep((target - now).total_seconds())
-            await run_weekly_norm_report(bot)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("[NORM] weekly report task failed")
 
 
 async def run_init_db() -> None:
@@ -335,7 +322,7 @@ def _spawn_workers(bot: Bot) -> list[asyncio.Task]:
             "archive", daily_archive_task(bot), tick_interval=3600.0
         ),
         monitor.register_task(
-            "norm", weekly_norm_task(bot), tick_interval=3600.0
+            "norm_notify", norm_notification_task(bot), tick_interval=300.0
         ),
         monitor.register_task(
             "weekly_admin_report",

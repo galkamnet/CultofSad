@@ -792,11 +792,16 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         edit = self.session.last_edit()
         assert edit is not None
         text = edit["text"]
+        # Норма сортирует отстающих сверху; на странице 1/2 админ может быть
+        # на второй странице. Находим его там, не ломая проверку содержимого.
+        if "DashAdmin" not in text:
+            await self._cb_dm(OWNER_TG, "dash:team:1", panel_id)
+            page2 = self.session.last_edit()
+            assert page2 is not None
+            text = page2["text"]
         self.assertIn("📊 СТАТИСТИКА КОМАНДЫ", text)
         self.assertIn("DashAdmin", text)
-        self.assertIn("Роль: Admin", text)
-        self.assertIn(f"Тикетов: {expected['closed']}", text)
-        self.assertIn(f"Наград выдал: {expected['rewards_admin']}", text)
+        self.assertIn(f"Закрыто: {expected['closed']}", text)
         self.assertIn("📈 Подробнее", self._buttons(edit["reply_markup"]))
         callbacks = [callback for _, callback in self._markup_pairs(edit["reply_markup"])]
         target = f"dash:admin_stats:{int(self.admin['id'])}:0"
@@ -827,8 +832,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         await self._cb_dm(OWNER_TG, "dash:team:0", panel_id)
         back = self.session.last_edit()
         assert back is not None
-        self.assertIn(f"Тикетов: {expected['closed']}", back["text"])
-        self.assertIn(f"Наград выдал: {expected['rewards_admin']}", back["text"])
+        self.assertIn(f"Закрыто: {expected['closed']}", back["text"])
 
     async def test_admin_stats_detail_zero_rewards(self) -> None:
         new_admin = await repo.create_admin(
@@ -906,7 +910,7 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         panel = self.session.last_group_send()
         assert panel is not None
         self.assertIn("ДАШБОРД АДМИНА", panel["text"])
-        self.assertIn("Мои тикеты: 0", panel["text"])
+        self.assertIn("<b>Мои тикеты:</b> 0", panel["text"])
         self.assertIn("Общая нагрузка:", panel["text"])
         self.assertIn("открытых тикетов 1", panel["text"])
         texts = self._panel_keyboard_texts(int(panel["message_id"]))
@@ -1105,6 +1109,40 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.group_sends(), [])
         row = await repo.get_admin_by_tg_id(self.conn, int(self.admin["tg_user_id"]))
         self.assertEqual(str(row["role"]), "admin")
+
+    async def _grant_audit_rows(self, count: int) -> None:
+        """Создаёт audit-логи для владельца (для пагинации)."""
+        for index in range(count):
+            await self.conn.execute(
+                """
+                INSERT INTO admin_activity_log
+                    (admin_id, action_type, ticket_id, created_at)
+                VALUES (?, 'reply', NULL, datetime('now', ?))
+                """,
+                (int(self.owner["id"]), f"-{(index % 60) + 1} seconds"),
+            )
+        await self.conn.commit()
+
+    async def test_admin_dashboard_has_stats_screen(self) -> None:
+        await self._feed(ADMIN_TG, "/dashboard")
+        panel = self.session.last_group_send()
+        assert panel is not None
+        self.assertIn("📊 Статистика", self._panel_keyboard_texts(panel["message_id"]))
+
+        self.session.clear()
+        await self._feed_callback(
+            ADMIN_TG,
+            "ap:stats:week:actions_count",
+            message_id=int(panel["message_id"]),
+            chat_id=GROUP_ID,
+        )
+        edited = self.session.last_edit()
+        assert edited is not None
+        self.assertIn("Моя статистика", edited["text"])
+        self.assertIn("Объем:", edited["text"])
+        self.assertIn("Качество:", edited["text"])
+        self.assertIn("Норма:", edited["text"])
+        self.assertIn("Неделя", edited["text"])
 
     async def test_audit_pagination_edits_only(self) -> None:
         await self._grant_audit_rows(25)
@@ -1365,12 +1403,16 @@ class DashboardTest(unittest.IsolatedAsyncioTestCase):
 
         await self._feed(ADMIN_TG, "/panel", chat_id=PRIVATE_ID)
         admin_panel = self.session.sent[-1]
-        self.assertIn("Используйте /dashboard в группе", admin_panel["text"])
+        # /panel для админа в ЛС открывает тот же экран личной статистики,
+        # что и кнопка "📊 Статистика" в групповом /dashboard.
+        self.assertIn("Моя статистика", admin_panel["text"])
+        self.assertIn("Норма:", admin_panel["text"])
         self.assertNotIn("📒 Мои заметки", self._buttons(admin_panel["reply_markup"]))
 
         await self._feed(9201, "/panel", chat_id=PRIVATE_ID)
         co_panel = self.session.sent[-1]
-        self.assertIn("Используйте /dashboard в группе", co_panel["text"])
+        self.assertIn("Моя статистика", co_panel["text"])
+        self.assertIn("Норма:", co_panel["text"])
         self.assertNotIn("📒 Мои заметки", self._buttons(co_panel["reply_markup"]))
 
         self.session.clear()

@@ -116,6 +116,11 @@ def _admin_block(admin: dict[str, Any]) -> str:
             f"Ср. время: {average_text}"
         )
         lines.append(f"💬 Сообщения: {int(admin.get('messages_count') or 0)} всего")
+        norm = int(admin.get("norm") or 0)
+        norm_messages = int(admin.get("norm_messages") or 0)
+        if norm > 0:
+            emoji = "🟢" if norm_messages >= norm else "🔴"
+            lines.append(f"🎯 Норма: {norm_messages}/{norm} {emoji}")
         lines.append(f"⚠️ Варны: {int(admin.get('warnings_count') or 0)} выдано")
 
     lines.append(f"🛌 Отдых: {format_duration(int(admin.get('rest_seconds') or 0))}")
@@ -147,6 +152,7 @@ def build_weekly_pages(
     *,
     now: datetime | None = None,
     page_size: int = PAGE_SIZE,
+    summary_line: str | None = None,
 ) -> list[str]:
     """Собирает страницы отчёта (по 10 админов) с заголовком и периодом.
 
@@ -170,10 +176,15 @@ def build_weekly_pages(
             for index in range(0, len(ordered), size)
         ]
         if all(len(page) <= MAX_TEXT_LENGTH for page in pages):
+            if summary_line:
+                pages[-1] = pages[-1].rstrip() + "\n\n" + summary_line
             return pages
 
     # Страховка: один админ на страницу (для аномально длинных данных).
-    return [_render_page(header, [admin]) for admin in ordered]
+    pages = [_render_page(header, [admin]) for admin in ordered]
+    if summary_line and pages:
+        pages[-1] = pages[-1].rstrip() + "\n\n" + summary_line
+    return pages
 
 
 def _next_page_keyboard(next_page: int) -> InlineKeyboardMarkup:
@@ -225,7 +236,16 @@ async def run_weekly_admin_report(
         logger.exception("[WEEKLY-REPORT] не удалось собрать данные за неделю")
         return False
 
-    pages = build_weekly_pages(admins, now=moment)
+    norm = int(settings.admin_weekly_message_norm)
+    for admin in admins:
+        admin["norm"] = norm
+        admin["norm_messages"] = await repo.get_admin_norm_count(
+            conn, int(admin["admin_id"]), now=moment
+        )
+    active_admins = [admin for admin in admins if int(admin.get("is_active") or 0)]
+    done = sum(1 for admin in active_admins if int(admin["norm_messages"]) >= norm)
+    summary_line = f"Норму выполнили: {done} из {len(active_admins)} админов."
+    pages = build_weekly_pages(admins, now=moment, summary_line=summary_line)
     recipients = [int(tg_id) for tg_id in settings.owner_ids]
     if not recipients:
         logger.warning("[WEEKLY-REPORT] OWNER_IDS пуст — отчёт не отправлен")

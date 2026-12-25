@@ -137,7 +137,7 @@ class TestWelcomeKeyboardAndConfig(unittest.TestCase):
         )
         self.assertEqual(owner[0], admin[0])
         self.assertEqual(owner[1], admin[1])
-        self.assertEqual(owner[2], [("📊 Статистика", "menu:owner_stats", None)])
+        self.assertEqual(owner[2], [("📊 Статистика", "dash:team:0", None)])
 
     def test_no_url_buttons_in_any_scenario(self) -> None:
         for scenario in ("new", "returning", "in_ticket", "admin", "owner"):
@@ -501,7 +501,8 @@ class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
         avg = (time.perf_counter() - start) / 50
         self.assertLess(avg, 0.1, f"{avg * 1000:.2f} ms на /start")
 
-    async def test_admin_and_owner_start_scenarios(self) -> None:
+    async def test_start_menu_is_role_independent(self) -> None:
+        # /start намеренно показывает общее меню; роли управляются /panel и /dashboard.
         admin = await repo.create_admin(
             self.conn, tg_user_id=8201, display_tag="PerfAdmin", role="admin"
         )
@@ -511,30 +512,21 @@ class TestWelcomePerformance(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(admin)
         self.assertIsNotNone(owner)
 
-        admin_message = SimpleNamespace(
-            from_user=SimpleNamespace(id=8201), text="/start", answer=AsyncMock()
-        )
-        await cmd_start(admin_message)  # type: ignore[arg-type]
-        admin_dump = _keyboard_dump(
-            admin_message.answer.call_args.kwargs["reply_markup"]
-        )
-        self.assertEqual(
-            admin_dump,
-            [
-                [("📋 Тикеты", "dash:menu", None)],
-                [("⏸️ Отдых", "rest:add", None)],
-            ],
-        )
-
-        owner_message = SimpleNamespace(
-            from_user=SimpleNamespace(id=8202), text="/start", answer=AsyncMock()
-        )
-        await cmd_start(owner_message)  # type: ignore[arg-type]
-        owner_dump = _keyboard_dump(
-            owner_message.answer.call_args.kwargs["reply_markup"]
-        )
-        self.assertEqual(len(owner_dump), 3)
-        self.assertEqual(owner_dump[2], [("📊 Статистика", "menu:owner_stats", None)])
+        expected_new = [
+            [("💬 Начать разговор", "menu:create_ticket", None)],
+            [("🤫 Просто выдохнуть", "menu:exhale", None)],
+        ]
+        for tg_user_id in (8201, 8202):
+            message = SimpleNamespace(
+                from_user=SimpleNamespace(id=tg_user_id),
+                text="/start",
+                answer=AsyncMock(),
+            )
+            await cmd_start(message)  # type: ignore[arg-type]
+            self.assertEqual(
+                _keyboard_dump(message.answer.call_args.kwargs["reply_markup"]),
+                expected_new,
+            )
 
 
 if __name__ == "__main__":

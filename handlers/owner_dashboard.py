@@ -443,6 +443,12 @@ async def _cb_prepared(
         await callback.answer("Панель устарела. Откройте /dashboard.", show_alert=True)
         await state.clear()
         return None
+    # Групповое /dashboard не всегда пишет admin_id в состояние; без этого
+    # reply-триггеры не могут определить, кому принадлежит сессия.
+    await state.update_data(
+        admin_id=int(admin["id"]), tg_user_id=int(admin["tg_user_id"])
+    )
+    data = await state.get_data()
     return admin, data
 
 
@@ -1066,6 +1072,29 @@ def _admin_in_service(admin: Any) -> str:
     return "Да"
 
 
+def _team_sort_key(
+    admin: Any,
+    stats_map: dict[int, dict[str, Any]] | None,
+    norm_map: dict[int, int] | None,
+) -> tuple[int, int, int]:
+    """Кто не догнал норму — сверху; в green — по убыванию сообщений."""
+    admin_id = int(_field(admin, "id"))
+    stats = (stats_map or {}).get(admin_id, {})
+    messages = int(stats.get("messages_count", 0) or 0)
+    norm = int((norm_map or {}).get(admin_id, 0))
+    if messages < norm:
+        return (0, messages, admin_id)
+    return (1, -messages, admin_id)
+
+
+def _ordered_team_admins(
+    rows: list[Any],
+    stats_map: dict[int, dict[str, Any]] | None,
+    norm_map: dict[int, int] | None,
+) -> list[Any]:
+    return sorted(rows, key=lambda admin: _team_sort_key(admin, stats_map, norm_map))
+
+
 def _team_text(
     rows: list[Any],
     closed_map: dict[int, int],
@@ -1074,26 +1103,41 @@ def _team_text(
     total_pages: int,
     total_active: int,
     *,
+    stats_map: dict[int, dict[str, Any]] | None = None,
+    norm_map: dict[int, int] | None = None,
     notice: str | None = None,
 ) -> str:
     lines = ["📊 СТАТИСТИКА КОМАНДЫ", ""]
     if notice:
         lines.extend([f"✅ {notice}", ""])
-    lines.append(
-        f"Активных админов: {int(total_active)} · страница {page + 1}/{total_pages}"
-    )
+    lines.append("Период: Неделя (Пн–Вс МСК)")
+    lines.append(f"Активных админов: {int(total_active)} · страница {page + 1}/{total_pages}")
     lines.append("")
     if not rows:
         lines.append("Нет активных админов.")
         return "\n".join(lines)
-    for admin in rows:
+    limit = int(settings.admin_weekly_message_norm)
+    ordered = _ordered_team_admins(rows, stats_map, norm_map)
+    done = 0
+    for admin in ordered:
         admin_id = int(_field(admin, "id"))
-        lines.append(f"👤 {_display_mention(admin)} | Роль: {_stats_role_label(admin)}")
+        stats = (stats_map or {}).get(admin_id, {})
+        messages = int(stats.get("messages_count", 0) or 0)
+        norm = int((norm_map or {}).get(admin_id, 0))
+        emoji = "🟢" if messages >= norm else "🔴"
+        if messages >= norm:
+            done += 1
+        closed = int(stats.get("tickets_closed", 0) or 0)
+        average = _fmt_minutes(stats.get("avg_first_response"))
+        rating = stats.get("feedback_rating")
+        rating_text = f"{float(rating):.1f}" if rating is not None else "—"
+        tag = str(_field(admin, "display_tag") or "—").lstrip("#@")
         lines.append(
-            f"📊 Тикетов: {int(closed_map.get(admin_id, 0))} | "
-            f"Наград выдал: {int(rewards_map.get(admin_id, 0))}"
+            f"{emoji} {tag} — {messages}/{norm} | "
+            f"Закрыто: {closed} | Ср. время: {average} | Рейтинг: {rating_text}"
         )
-        lines.append("")
+    lines.append("")
+    lines.append(f"Норму выполнили: {done} из {int(total_active)}")
     return "\n".join(lines).rstrip()
 
 
@@ -1454,9 +1498,16 @@ async def _render_admin_stats_list(
         int(row["id"]): await repo.count_user_rewards_by_admin(conn, int(row["id"]))
         for row in active_rows
     }
-    total_pages = max(1, math.ceil(len(active_rows) / TEAM_PAGE_SIZE))
+    stats_map: dict[int, dict[str, Any]] = {}
+    norm_map: dict[int, int] = {}
+    for row in active_rows:
+        admin_id = int(_field(row, "id"))
+        stats_map[admin_id] = await repo.get_admin_stats(conn, admin_id, "week")
+        norm_map[admin_id] = await repo.get_admin_norm_count(conn, admin_id)
+    ordered_rows = _ordered_team_admins(active_rows, stats_map, norm_map)
+    total_pages = max(1, math.ceil(len(ordered_rows) / TEAM_PAGE_SIZE))
     page = max(0, min(page, total_pages - 1))
-    page_rows = active_rows[page * TEAM_PAGE_SIZE : (page + 1) * TEAM_PAGE_SIZE]
+    page_rows = ordered_rows[page * TEAM_PAGE_SIZE : (page + 1) * TEAM_PAGE_SIZE]
     await state.set_state(DashboardStates.main)
     await _render(
         state,
@@ -1468,6 +1519,8 @@ async def _render_admin_stats_list(
             page,
             total_pages,
             len(active_rows),
+            stats_map=stats_map,
+            norm_map=norm_map,
             notice=notice,
         ),
         _team_keyboard(page_rows, page, total_pages),
@@ -1681,11 +1734,15 @@ async def cmd_panel(message: Message, state: FSMContext, bot: Bot) -> None:
     admin = await repo.get_admin_by_tg_id(_conn(), message.from_user.id)
     if admin is None or not _field(admin, "is_active", 1):
         _log_login(message, success=False, detail="/panel")
-        await message.answer("Эта команда доступна только владельцу.")
+        await message.answer("Эта команда доступна только администратору.")
         return
     if not _is_owner(admin):
-        _log_login(message, success=False, detail="/panel")
-        await message.answer("Используйте /dashboard в группе.")
+        # Админ в ЛС получает тот же экран личной статистики и нормы,
+        # что и кнопка «📊 Статистика» в групповом /dashboard.
+        _log_login(message, success=True, detail="/panel admin")
+        from admin_handlers import send_admin_stats
+
+        await send_admin_stats(message, int(admin["id"]), "all_time")
         return
 
     logger.info(
@@ -2586,22 +2643,113 @@ async def cb_project_stats_refresh(
     await _render_project_stats(state, bot, notice="Данные обновлены")
 
 
+async def _render_team_direct(
+    callback: CallbackQuery,
+    bot: Bot,
+    *,
+    page: int = 0,
+) -> bool:
+    """Командная таблица без FSM (для старых панелей /panel)."""
+    conn = _conn()
+    rows = await repo.list_admins_with_categories(conn)
+    active_rows = [row for row in rows if bool(_field(row, "is_active", 1))]
+    closed_map = await repo.get_closed_tickets_counts_by_admin(conn)
+    rewards_map = {
+        int(row["id"]): await repo.count_user_rewards_by_admin(conn, int(row["id"]))
+        for row in active_rows
+    }
+    stats_map: dict[int, dict[str, Any]] = {}
+    norm_map: dict[int, int] = {}
+    for row in active_rows:
+        admin_id = int(_field(row, "id"))
+        stats_map[admin_id] = await repo.get_admin_stats(conn, admin_id, "week")
+        norm_map[admin_id] = await repo.get_admin_norm_count(conn, admin_id)
+    ordered_rows = _ordered_team_admins(active_rows, stats_map, norm_map)
+    total_pages = max(1, math.ceil(len(ordered_rows) / TEAM_PAGE_SIZE))
+    page = max(0, min(page, total_pages - 1))
+    page_rows = ordered_rows[page * TEAM_PAGE_SIZE : (page + 1) * TEAM_PAGE_SIZE]
+    text = _team_text(
+        page_rows,
+        closed_map,
+        rewards_map,
+        page,
+        total_pages,
+        len(active_rows),
+        stats_map=stats_map,
+        norm_map=norm_map,
+    )
+    builder = _team_keyboard(page_rows, page, total_pages)
+    builder.row(_button("⬅️ В панель", "adm:panel"))
+    if callback.message is not None:
+        try:
+            await callback.message.edit_text(text, reply_markup=builder.as_markup())
+        except Exception:
+            logger.exception("Не удалось обновить команду в старой панели")
+    await callback.answer()
+    return True
+
+
+async def _render_admin_stats_direct(
+    callback: CallbackQuery,
+    admin_id: int,
+    page: int,
+) -> bool:
+    """Детали статистики админа без FSM (для старых панелей /panel)."""
+    conn = _conn()
+    admin = await repo.get_admin_by_id(conn, admin_id)
+    if admin is None:
+        await callback.answer("Администратор не найден.", show_alert=True)
+        return False
+    reward_count = await repo.count_user_rewards_by_admin(conn, admin_id)
+    last_rewards = await repo.list_user_rewards_by_admin(conn, admin_id, limit=1)
+    closed_tickets = await repo.count_closed_tickets_by_admin(conn, admin_id)
+    rating = await repo.get_admin_feedback_rating(conn, admin_id)
+    text = _admin_stats_text(
+        admin,
+        reward_count=reward_count,
+        last_reward=last_rewards[0] if last_rewards else None,
+        closed_tickets=closed_tickets,
+        rating_average=rating["average"],
+    )
+    if callback.message is not None:
+        try:
+            await callback.message.edit_text(
+                text, reply_markup=_admin_stats_keyboard(page)
+            )
+        except Exception:
+            logger.exception("Не удалось обновить статистику админа в старой панели")
+    await callback.answer()
+    return True
+
+
 @router.callback_query(F.data.startswith("dash:team:"), )
 async def cb_team(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     prepared = await _cb_prepared(callback, state)
-    if prepared is None:
+    if prepared is not None:
+        admin, _ = prepared
+        if not _is_owner(admin):
+            await callback.answer("⛔ Только для владельца.", show_alert=True)
+            return
+        await callback.answer()
+        try:
+            page = int((callback.data or "").rsplit(":", 1)[-1])
+        except ValueError:
+            page = 0
+        if not await _render_team(state, bot, page=page):
+            await callback.answer("⛔ Только для владельца.", show_alert=True)
         return
-    admin, data = prepared
-    if not _is_owner(admin):
-        await callback.answer("⛔ Только для владельца.", show_alert=True)
-        return
-    await callback.answer()
-    try:
-        page = int((callback.data or "").rsplit(":", 1)[-1])
-    except ValueError:
-        page = 0
-    if not await _render_team(state, bot, page=page):
-        await callback.answer("⛔ Только для владельца.", show_alert=True)
+
+    # Старые панели /panel не имеют FSM-состояния дашборда.
+    if (callback.data or "").startswith("dash:team:"):
+        admin = await repo.get_admin_by_tg_id(_conn(), callback.from_user.id)
+        if admin is not None and _is_owner(admin):
+            try:
+                page = int((callback.data or "").rsplit(":", 1)[-1])
+            except ValueError:
+                page = 0
+            if await _render_team_direct(callback, bot, page=page):
+                return
+    await callback.answer("Панель устарела. Откройте /dashboard.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("dash:admin_stats:"))
@@ -2609,13 +2757,6 @@ async def cb_admin_stats(
     callback: CallbackQuery, state: FSMContext, bot: Bot
 ) -> None:
     prepared = await _cb_prepared(callback, state)
-    if prepared is None:
-        return
-    admin, _ = prepared
-    if not _is_owner(admin):
-        await callback.answer("⛔ Только для владельца.", show_alert=True)
-        return
-    await callback.answer()
     try:
         _, _, admin_id_text, page_text = (callback.data or "").split(":")
         admin_id = int(admin_id_text)
@@ -2623,6 +2764,20 @@ async def cb_admin_stats(
     except ValueError:
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
+
+    if prepared is None:
+        admin = await repo.get_admin_by_id(_conn(), admin_id)
+        if admin is not None and _is_owner(admin):
+            if await _render_admin_stats_direct(callback, admin_id, page):
+                return
+        await callback.answer("⛔ Только для владельца.", show_alert=True)
+        return
+
+    admin, _ = prepared
+    if not _is_owner(admin):
+        await callback.answer("⛔ Только для владельца.", show_alert=True)
+        return
+    await callback.answer()
     if not await _render_admin_stats_detail(
         state, bot, admin_id=admin_id, page=page
     ):

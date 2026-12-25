@@ -235,6 +235,8 @@ class TestScheduling(unittest.TestCase):
 
 class WeeklyDbTestBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        # database.init_db() reuses one global connection; reset it per test.
+        await database.close_db()
         self.tmpdir = tempfile.mkdtemp(prefix="cult_weekly_")
         self.db_path = Path(self.tmpdir) / "data" / "bot.db"
         self.conn = await database.init_db(self.db_path)

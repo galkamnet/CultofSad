@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Sequence
@@ -31,21 +32,18 @@ NORM_STATE_KEY = "last_norm_report_sent"
 # не требует tzdata и одинаково работает в Windows/Linux.
 REPORT_TZ = timezone(timedelta(hours=3))
 
-Bucket = Literal["green", "yellow", "red"]
+Bucket = Literal["green", "red"]
 
 BUCKET_LABELS: dict[Bucket, str] = {
     "green": "Выполнили норму",
-    "yellow": "В процессе",
     "red": "Отстают",
 }
 BUCKET_EMOJI: dict[Bucket, str] = {
     "green": "🟢",
-    "yellow": "🟡",
     "red": "🔴",
 }
 
-NORM_GREEN_ABOVE = 100  # строго больше 100% — выполнили
-NORM_YELLOW_FROM = 80  # 80..100 — в процессе
+NORM_GREEN_FROM = 100  # 200/200 и выше — выполнили; без жёлтого
 BAR_WIDTH = 10
 BAR_FULL = "█"
 BAR_EMPTY = "░"
@@ -85,11 +83,9 @@ def progress_percent(messages: int, norm: int) -> int:
 
 
 def bucket_for_percent(percent: int) -> Bucket:
-    """101%+ — 🟢, 80..100 — 🟡, ниже 80 — 🔴 (границы включительно)."""
-    if percent > NORM_GREEN_ABOVE:
+    """≥100% — 🟢, <100% — 🔴. Жёлтого нет: цвета жёсткие по норме."""
+    if percent >= NORM_GREEN_FROM:
         return "green"
-    if percent >= NORM_YELLOW_FROM:
-        return "yellow"
     return "red"
 
 
@@ -137,7 +133,7 @@ def build_norm_report(
     week = week_number if week_number is not None else moment.isocalendar().week
     norm_value = _as_int(norm)
 
-    groups: dict[Bucket, list[dict[str, Any]]] = {"green": [], "yellow": [], "red": []}
+    groups: dict[Bucket, list[dict[str, Any]]] = {"green": [], "red": []}
     for item in summary:
         percent = progress_percent(item.get("messages_count"), norm_value)
         groups[bucket_for_percent(percent)].append(item)
@@ -153,7 +149,7 @@ def build_norm_report(
         f"📊 Еженедельный отчет по нормам (Неделя {week})",
         f"Норма: {norm_value} {_plural_ru(norm_value, 'сообщение', 'сообщения', 'сообщений')}",
     ]
-    for bucket in ("green", "yellow", "red"):
+    for bucket in ("green", "red"):
         members = sorted(groups[bucket], key=sort_key)
         if not members:
             continue
@@ -285,3 +281,74 @@ async def run_weekly_norm_report(
     if delivered == len(recipients):
         await repo.set_bot_state(db_conn, NORM_STATE_KEY, week_key)
     return delivered == len(recipients)
+
+NORM_NOTIFY_PREFIX = "norm_notified_"
+
+
+def _msk_now(value: datetime | None) -> datetime:
+    moment = value or datetime.now(REPORT_TZ)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=REPORT_TZ)
+    return moment.astimezone(REPORT_TZ)
+
+
+async def check_norm_notifications(
+    bot: Bot,
+    *,
+    conn: Any | None = None,
+    norm: int | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Отправляет одно уведомление при достижении нормы и ставит флаг недели.
+
+    Проверка безопасна к повторным запускам: флаг хранится в ``bot_state``
+    как ``norm_notified_<admin_id>_<week_key>``. Если отправка не удалась,
+    флаг не ставится и повтор произойдёт на следующем цикле.
+    """
+    db_conn = conn if conn is not None else get_conn()
+    norm_value = settings.admin_weekly_message_norm if norm is None else _as_int(norm)
+    moment = _msk_now(now)
+    week_key = _iso_week_key(moment)
+    summary = await repo.get_all_admins_norm_summary(db_conn, now=moment)
+    sent = 0
+    for item in summary:
+        messages = _as_int(item.get("messages_count"))
+        if messages < norm_value:
+            continue
+        tg_id = _as_int(item.get("tg_user_id"))
+        if tg_id <= 0:
+            continue
+        admin_id = _as_int(item.get("admin_id"))
+        state_key = f"{NORM_NOTIFY_PREFIX}{admin_id}_{week_key}"
+        if await repo.get_bot_state(db_conn, state_key):
+            continue
+        text = (
+            f"✅ Норма выполнена ({messages}/{norm_value}). "
+            "Можешь завершить смену или продолжить."
+        )
+        try:
+            await bot.send_message(tg_id, text)
+        except Exception:
+            logger.exception(
+                "[NORM] не удалось отправить уведомление admin_id=%s tg_id=%s",
+                admin_id,
+                tg_id,
+            )
+            continue
+        await repo.set_bot_state(db_conn, state_key, week_key)
+        sent += 1
+    return sent
+
+
+async def norm_notification_task(bot: Bot) -> None:
+    """Фоновая задача: проверка нормы раз в 5 минут."""
+    while True:
+        try:
+            sent = await check_norm_notifications(bot)
+            if sent:
+                logger.info("[NORM] отправил уведомления: %s", sent)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[NORM] проверка нормы упала")
+        await asyncio.sleep(300)

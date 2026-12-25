@@ -41,6 +41,26 @@ def admin_main_keyboard() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    """Панель администратора: статистика отдельно от нормы и смены."""
+    builder = InlineKeyboardBuilder()
+    builder.row(_button("📊 Статистика", "ap:stats:all_time:actions_count"))
+    builder.row(_button("📈 Норма", "adm:norm"))
+    builder.row(_button("🕐 Смена", "adm:shift"))
+    builder.row(_button("⬅️ В меню", "ap:menu"))
+    return builder.as_markup()
+
+
+def administration_panel_keyboard() -> InlineKeyboardMarkup:
+    """Совместимость со старой кнопкой панели (новая — admin_panel_keyboard)."""
+    return admin_panel_keyboard()
+
+
+def admin_shift_button() -> InlineKeyboardButton:
+    """Кнопка смены для старых панелей."""
+    return _button("🕐 Смена", "adm:shift")
+
+
 def tickets_keyboard(rows: Any, *, page: int, total_pages: int) -> InlineKeyboardMarkup:
     """Список назначенных тикетов с пагинацией."""
     builder = InlineKeyboardBuilder()
@@ -113,6 +133,22 @@ def stats_period_keyboard(
         for value, label in STATS_METRIC_LABELS.items()
     ]
     builder.row(*metric_buttons)
+    builder.row(_button("⬅️ В меню", "ap:menu"))
+    return builder.as_markup()
+
+
+def admin_stats_keyboard(period: str) -> InlineKeyboardMarkup:
+    """Клавиатура выбора периода личной статистики."""
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        *[
+            _button(
+                f"✓ {label}" if value == period else label,
+                f"ap:stats:{value}:actions_count",
+            )
+            for value, label in STATS_PERIOD_LABELS.items()
+        ]
+    )
     builder.row(_button("⬅️ В меню", "ap:menu"))
     return builder.as_markup()
 

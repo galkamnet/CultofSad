@@ -922,7 +922,8 @@ async def run_migrations(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE admins ADD COLUMN work_schedule TEXT")
     # Модерация: срок варна, причина закрытия тикета при бане.
     user_warnings_columns = await _table_columns(conn, "user_warnings")
-    if "expires_at" not in user_warnings_columns:
+    # Старые схемы без user_warnings не должны падать на миграции.
+    if user_warnings_columns and "expires_at" not in user_warnings_columns:
         await conn.execute("ALTER TABLE user_warnings ADD COLUMN expires_at INTEGER")
     users_columns = await _table_columns(conn, "users")
     if users_columns and "ban_expires_at" not in users_columns:
